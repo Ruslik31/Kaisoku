@@ -1,0 +1,71 @@
+name: Sync Kaisoku and build
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  repository_dispatch:
+    types: [source_pushed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check sync without pushing branches or building
+        type: boolean
+        default: false
+      rebuild:
+        description: Build even if this source revision is already published
+        type: boolean
+        default: false
+
+concurrency:
+  group: kaisoku-sync-and-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.repository == 'Ruslik31/Kaisoku' && github.ref == 'refs/heads/unstable-ci'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      source: ${{ steps.sync.outputs.source }}
+      build: ${{ steps.sync.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          bash .github/scripts/sync-fork.sh ${DRY_RUN:-false}
+          if [[ "$DRY_RUN" == true ]]; then exit 0; fi
+          source_sha=$(git rev-parse sync-clean)
+          version=$(git show sync-clean:app/build.gradle | sed -n "s/^[[:space:]]*versionName = '\(.*\)'.*/\1/p")
+          [[ "$version" =~ ^[0-9][0-9A-Za-z._-]*$ ]]
+          tag="v$version"
+          published=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name == \"kaisoku-${tag}-installable.apk\" and .state == \"uploaded\") | .id" 2>/dev/null || true)
+          echo "source=$source_sha" >> "$GITHUB_OUTPUT"
+          if [[ "$source_sha" != "$published" || -z "$asset" || "$REBUILD" == true ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+  debug:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      source_sha: ${{ needs.sync.outputs.source }}
+    secrets: inherit
+  release:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      source_sha: ${{ needs.sync.outputs.source }}
+    secrets: inherit
