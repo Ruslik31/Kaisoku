@@ -1,5 +1,7 @@
 package org.koitharu.kotatsu.details.ui
 
+import org.koitharu.kotatsu.core.util.ext.isHttpUrl
+
 import android.app.assist.AssistContent
 import android.content.Context
 import android.content.Intent
@@ -154,6 +156,7 @@ class DetailsActivity :
     @Inject
     lateinit var settings: AppSettings
     @Inject lateinit var recommendationUi: org.koitharu.kotatsu.suggestions.local.RecommendationUi
+    @Inject lateinit var communitySimilarUi: org.koitharu.kotatsu.community.ui.CommunitySimilarUi
 
     @Inject
     lateinit var community: CommunityRepository
@@ -176,6 +179,7 @@ class DetailsActivity :
         get() = viewBinding.containerBottomSheet
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        org.koitharu.kotatsu.core.archive.ArchiveSessionLifecycle.enforceBeforeDisplay()
         super.onCreate(savedInstanceState)
         setContentView(ActivityDetailsBinding.inflate(layoutInflater))
         infoBinding = LayoutDetailsTableBinding.bind(viewBinding.root)
@@ -221,7 +225,8 @@ class DetailsActivity :
         }
 
         val appRouter = router
-        viewModel.mangaDetails.filterNotNull().observe(this, ::onMangaUpdated)
+        combine(viewModel.mangaDetails.filterNotNull(), viewModel.selectedBranch, ::Pair)
+            .observe(this) { (details, branch) -> onMangaUpdated(details, branch) }
         viewModel.coverUrl.observe(this, ::loadCover)
         viewModel.backdropUrl.observe(this, ::loadBackdrop)
         viewModel.onMangaRemoved.observeEvent(this, ::onMangaRemoved)
@@ -238,6 +243,8 @@ class DetailsActivity :
         viewModel.scrobblingInfo.observe(this, ::onScrobblingInfoChanged)
         viewModel.localSize.observe(this, ::onLocalSizeChanged)
         viewModel.relatedManga.observe(this, ::onRelatedMangaChanged)
+        settings.observe(AppSettings.KEY_SUGGESTIONS_TITLE_ONLY, AppSettings.KEY_SUGGESTIONS_LEGACY)
+            .observe(this) { updateRelatedTitle() }
         viewModel.recommendationError.observe(this) { error ->
             val details = error?.takeIf { it.isNotBlank() && settings.isRelatedMangaEnabled && !settings.useLegacySuggestions }
             viewBinding.buttonRecommendationErrorDetails?.isVisible = details != null
@@ -264,9 +271,7 @@ class DetailsActivity :
         )
         addMenuProvider(menuProvider)
         addMenuProvider(object : androidx.core.view.MenuProvider {
-            override fun onCreateMenu(menu: android.view.Menu, inflater: android.view.MenuInflater) {
-                menu.add(android.view.Menu.NONE, R.id.action_recommendation_provider_match, android.view.Menu.NONE, R.string.recommendation_public_match)
-            }
+            override fun onCreateMenu(menu: android.view.Menu, inflater: android.view.MenuInflater) = Unit
             override fun onPrepareMenu(menu: android.view.Menu) {
                 menu.findItem(R.id.action_recommendation_provider_match)?.isVisible = settings.publicRecommendations && !settings.useLegacySuggestions
             }
@@ -281,7 +286,9 @@ class DetailsActivity :
     }
 
     override fun onResume() {
+        org.koitharu.kotatsu.core.archive.ArchiveSessionLifecycle.enforceBeforeDisplay()
         super.onResume()
+        updateRelatedTitle()
         if (inlineChaptersEnabled != settings.isDetailsChaptersInline) {
             inlineChapters?.collapseSearch()
             recreate()
@@ -405,6 +412,13 @@ class DetailsActivity :
 
     override fun onRefresh() {
         viewModel.reload()
+    }
+
+    fun refreshCover() {
+        if (settings.isCoverRefreshActionEnabled && viewModel.coverUrl.value?.isHttpUrl() == true &&
+            viewModel.localArchiveFile == null) {
+            viewBinding.imageViewCover.reload(skipCache = true)
+        }
     }
 
     override fun onDraw() {
@@ -533,8 +547,16 @@ class DetailsActivity :
         }
     }
 
+    private fun updateRelatedTitle() {
+        viewBinding.textViewRelatedTitle.setText(when {
+            settings.useLegacySuggestions -> R.string.related_manga
+            settings.useTitleOnlySuggestions -> R.string.recommendations_similar_beta
+            else -> R.string.recommendations_beta
+        })
+    }
+
     private fun onRelatedMangaChanged(related: List<MangaListModel>) {
-        viewBinding.textViewRelatedTitle.setText(if (settings.useLegacySuggestions) R.string.related_manga else R.string.recommendations_beta)
+        updateRelatedTitle()
         if (related.isEmpty()) {
             (viewBinding.recyclerViewRelated.adapter as? BaseListAdapter<ListModel>)?.items = emptyList()
             viewBinding.groupRelated.isVisible = settings.isRelatedMangaEnabled && !settings.useLegacySuggestions
@@ -578,7 +600,7 @@ class DetailsActivity :
         }
     }
 
-    private fun onMangaUpdated(details: MangaDetails) {
+    private fun onMangaUpdated(details: MangaDetails, branch: String?) {
         val manga = details.toManga()
         with(viewBinding) {
             textViewTitle.text = manga.title
@@ -588,7 +610,7 @@ class DetailsActivity :
             textViewDescription.text = details.description.ifNullOrEmpty { getString(R.string.no_description) }
         }
         with(infoBinding) {
-            val translation = details.getLocale()
+            val translation = details.getLocale(branch)
             infoBinding.textViewTranslation.textAndVisible = translation?.getDisplayLanguage(translation)
                 ?.toTitleCase(translation)
             infoBinding.textViewTranslation.drawableStart = translation?.let {

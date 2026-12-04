@@ -139,6 +139,12 @@ class AppRouter private constructor(
     /** Activities **/
 
     fun openList(source: MangaSource, filter: MangaListFilter?, sortOrder: SortOrder?) {
+        (source.unwrap() as? org.koitharu.kotatsu.remote.library.RemoteLibrarySource)?.let { library ->
+            startActivity(org.koitharu.kotatsu.remote.library.LibraryBrowserActivity.intent(
+                contextOrNull() ?: return, library.connectionId,
+            ))
+            return
+        }
         if ((source.unwrap() as? MihonMangaSource)?.resolved()?.isCatalogue == false) {
             openSourceSettings(source)
             return
@@ -154,6 +160,12 @@ class AppRouter private constructor(
                 .putExtra(KEY_QUERY, query)
                 .putExtra(KEY_KIND, kind),
         )
+    }
+
+    fun openSearch(request: org.koitharu.kotatsu.search.domain.SearchRequest) {
+        startActivity(Intent(contextOrNull() ?: return, org.koitharu.kotatsu.search.ui.multi.SearchActivity::class.java)
+            .putExtra(KEY_QUERY, request.query).putExtra(KEY_KIND, request.kind)
+            .putExtra(org.koitharu.kotatsu.search.domain.SearchRequest.EXTRA, request.encode()))
     }
 
     fun openSearch(source: MangaSource, query: String) = openList(source, MangaListFilter(query = query), null)
@@ -358,6 +370,12 @@ class AppRouter private constructor(
     }
 
     fun openSourceSettings(source: MangaSource) {
+        (source.unwrap() as? org.koitharu.kotatsu.remote.library.RemoteLibrarySource)?.let { library ->
+            startActivity(org.koitharu.kotatsu.remote.library.LibraryBrowserActivity.intent(
+                contextOrNull() ?: return, library.connectionId,
+            ))
+            return
+        }
         startActivity(sourceSettingsIntent(contextOrNull() ?: return, source))
     }
 

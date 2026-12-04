@@ -1,5 +1,7 @@
 package org.koitharu.kotatsu.reader.ui.pager.webtoon
 
+import org.koitharu.kotatsu.reader.ui.pager.retainedPageCount
+
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -25,6 +27,7 @@ import org.koitharu.kotatsu.core.util.ext.firstVisibleItemPosition
 import org.koitharu.kotatsu.core.util.ext.observe
 import org.koitharu.kotatsu.core.util.ext.removeItemDecoration
 import org.koitharu.kotatsu.databinding.FragmentReaderWebtoonBinding
+import org.koitharu.kotatsu.reader.domain.indexOfPosition
 import org.koitharu.kotatsu.reader.domain.PageLoader
 import org.koitharu.kotatsu.reader.ui.ReaderState
 import org.koitharu.kotatsu.reader.ui.config.ReaderZoomScope
@@ -83,7 +86,7 @@ class WebtoonReaderFragment : BaseReaderFragment<FragmentReaderWebtoonBinding>()
             setHasFixedSize(true)
             // Match the mature Mihon webtoon viewer: keep nearby decoded holders available across
             // direction changes and disable dataset animations that move variable-height pages.
-            setItemViewCacheSize(WEBTOON_VIEW_CACHE_SIZE)
+            setItemViewCacheSize(context.retainedPageCount(WEBTOON_VIEW_CACHE_SIZE))
             itemAnimator = null
             adapter = readerAdapter
             addOnPageScrollListener(this@WebtoonReaderFragment)
@@ -253,9 +256,7 @@ class WebtoonReaderFragment : BaseReaderFragment<FragmentReaderWebtoonBinding>()
             }
         }
         if (pendingState != null) {
-            val position = pages.indexOfFirst {
-                it.chapterId == pendingState.chapterId && it.index == pendingState.page
-            }
+            val position = pages.indexOfPosition(pendingState.chapterId, pendingState.page) ?: -1
             setItems.join()
             if (position != -1) {
                 val restoreTarget = WebtoonPageKey(pages[position].chapterId, pages[position].id)

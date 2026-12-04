@@ -9,6 +9,27 @@ import kotlin.math.sqrt
 
 /** Small content vectors; no model, embeddings, or library data leaves the device. */
 object RecommendationRanker {
+
+    /** Opened, barely read and left for weeks: not something to recommend more of, unless it is a favourite. */
+    const val DROPPED_MAX_PROGRESS = 0.1f
+    private const val DROPPED_AFTER_MILLIS = 21L * 86_400_000L
+
+    /** What was read long ago still says something about the reader, only less than what is read now. */
+    private const val RECENCY_FLOOR = 0.25
+
+    /** Reading statistics are off for most people, so time spent is estimated from how far through a title they are. */
+    private const val PAGES_PER_CHAPTER = 25
+    private const val MILLIS_PER_PAGE = 20_000L
+
+    internal fun isDropped(title: TasteTitle, now: Long): Boolean =
+        !title.favorite && title.lastRead > 0 && title.progress in 0f..DROPPED_MAX_PROGRESS &&
+            now - title.lastRead > DROPPED_AFTER_MILLIS
+
+    /** Recorded time, or else what how far they got and how many chapters it has comes to; never less than either. */
+    internal fun engagementMillis(title: TasteTitle): Long {
+        if (title.durationMillis > 0 || title.progress < 0f || title.historyChapters <= 0) return title.durationMillis
+        return (title.progress.coerceIn(0f, 1f) * title.historyChapters * PAGES_PER_CHAPTER * MILLIS_PER_PAGE).toLong()
+    }
     private val stopWords = setOf("the", "a", "an", "of", "and", "to", "in", "my", "is", "no", "i", "и", "в", "на")
     private val separators = Regex("[\\p{P}\\p{Z}\\s]+")
 
@@ -65,7 +86,12 @@ object RecommendationRanker {
         diversity: Int,
         now: Long,
         limit: Int = 160,
+        titleOnlyDetails: Boolean = false,
+        publicRelationKeys: Set<String> = emptySet(),
     ): List<Recommendation> {
+        if (titleOnlyDetails && request is RecommendationRequest.Details) {
+            return rankTitleOnly(candidates, request.seed, limit, publicRelationKeys)
+        }
         val titles = taste.distinctBy { it.manga.source.name to it.manga.id }
         val vectors = candidates.associate { it.key to features(it.manga) }
         val tasteVectors = titles.map { it to features(it.manga) }
@@ -78,11 +104,14 @@ object RecommendationRanker {
         val weightedTasteVectors = tasteVectors.map { (title, vector) -> title to Weights(downweight(vector)) }
         val seed = (request as? RecommendationRequest.Details)?.seed
         val seedVector = seed?.let { Weights(downweight(features(it))) } ?: emptyWeights
-        val tasteByKind = weightedTasteVectors.groupBy { it.first.manga.recommendationKind() }
+        val tasteByKind = weightedTasteVectors.filterNot { isDropped(it.first, now) }
+            .groupBy { it.first.manga.recommendationKind() }
         val profiles = tasteByKind.mapValues { (_, input) ->
             val weighted = input.map { (title, vector) ->
-                val recency = if (title.lastRead > 0) exp(-ln(2.0) * (now - title.lastRead).coerceAtLeast(0) / (90.0 * 86400000)) else 1.0
-                val engagement = ln(1.0 + title.durationMillis.coerceIn(0, 36_000_000) / 60000.0).coerceAtMost(6.0)
+                val recency = if (title.lastRead > 0) {
+                    exp(-ln(2.0) * (now - title.lastRead).coerceAtLeast(0) / (90.0 * 86400000)).coerceAtLeast(RECENCY_FLOOR)
+                } else 1.0
+                val engagement = ln(1.0 + engagementMillis(title).coerceIn(0, 36_000_000) / 60000.0).coerceAtMost(6.0)
                 vector to ((if (title.favorite) 4.0 else 0.0) + (if (title.lastRead > 0) 1.0 else 0.0) + engagement) * recency
             }
             val total = weighted.sumOf { it.second }.coerceAtLeast(1.0)
@@ -135,5 +164,39 @@ object RecommendationRanker {
             }
         }
         return output
+    }
+
+    private fun rankTitleOnly(
+        candidates: List<Recommendation>,
+        seed: org.koitharu.kotatsu.parsers.model.Manga,
+        limit: Int,
+        publicRelationKeys: Set<String>,
+    ): List<Recommendation> {
+        val seedKey = seed.recommendationSourceKey()
+        val eligible = candidates.distinctBy { it.key }.filter {
+            it.key != seedKey && it.manga.recommendationKind() == seed.recommendationKind()
+        }.take(500)
+        val seedFeatures = features(seed)
+        val vectors = eligible.associate { it.key to features(it.manga) }
+        // Neither personal scores nor history-dependent document frequencies belong in this mode.
+        val frequency = (vectors.values + listOf(seedFeatures)).flatMap { it.keys }.groupingBy { it }.eachCount()
+        fun weights(vector: Map<String, Double>) = Weights(vector.mapValues { (key, value) ->
+            value / sqrt((frequency[key] ?: 1).toDouble())
+        })
+        val seedVector = weights(seedFeatures)
+        return eligible.mapNotNull { candidate ->
+            val vector = weights(vectors.getValue(candidate.key))
+            val similar = similarity(vector, seedVector)
+            val related = seedKey in candidate.relatedTo || publicRelationKeys.any { it in candidate.relatedTo }
+            if (similar <= 0.0 && !related) return@mapNotNull null
+            val reason = when {
+                related -> RecommendationReason.TITLE_RELATION
+                vector.values.keys.any { it.startsWith("g:") && it in seedFeatures } -> RecommendationReason.GENRES
+                vector.values.keys.any { it.startsWith("a:") && it in seedFeatures } -> RecommendationReason.AUTHOR
+                else -> RecommendationReason.TITLE_TERMS
+            }
+            val score = (similar + if (related) .08 else 0.0).coerceIn(0.0, 1.0)
+            candidate.copy(score = score, confidence = score, reason = reason, because = null)
+        }.sortedWith(compareByDescending<Recommendation> { it.score }.thenBy { it.key }).take(limit.coerceAtLeast(0))
     }
 }
