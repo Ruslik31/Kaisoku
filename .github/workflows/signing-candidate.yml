@@ -92,17 +92,57 @@ jobs:
                   }
               }
           }
+          gradle.beforeProject { project ->
+              project.tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+                  testLogging.exceptionFormat = 'FULL'
+                  testLogging.events = ['failed']
+              }
+          }
           ''' % parser)
           PY
-      - name: Test and assemble unsigned release
+      - name: Record JVM locale contract
+        run: |
+          cat > LocaleProbe.java <<'JAVA'
+          import java.util.*;
+          class LocaleProbe {
+            public static void main(String[] args) {
+              Set<String> languages = new HashSet<>(Arrays.asList(Locale.getISOLanguages()));
+              System.out.println("JVM " + System.getProperty("java.version") + "; default " + Locale.getDefault());
+              for (String id : List.of("en", "fr", "de", "zh", "id", "in")) {
+                System.out.println(id + "=" + languages.contains(id));
+              }
+            }
+          }
+          JAVA
+          java LocaleProbe.java
+      - name: Test pinned parsers
         working-directory: source
         env:
           JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=4
         run: |
-          ./gradlew -I ../local-parsers.init.gradle :signing-parsers:test :app:testDebugUnitTest :app:assembleRelease :app:lintRelease \
+          ./gradlew -I ../local-parsers.init.gradle :signing-parsers:test \
             --no-daemon --no-parallel --max-workers=2 --console=plain \
             -Pkotlin.compiler.execution.strategy=in-process \
             '-Dorg.gradle.jvmargs=-Xmx6g -XX:ActiveProcessorCount=4 -Dfile.encoding=UTF-8'
+      - name: Test app and assemble unsigned release
+        working-directory: source
+        env:
+          JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=4
+        run: |
+          ./gradlew -I ../local-parsers.init.gradle :app:testDebugUnitTest :app:assembleRelease :app:lintRelease \
+            --no-daemon --no-parallel --max-workers=2 --console=plain \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            '-Dorg.gradle.jvmargs=-Xmx6g -XX:ActiveProcessorCount=4 -Dfile.encoding=UTF-8'
+      - name: Preserve test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-test-results
+          path: |
+            parsers/build/test-results/test/*.xml
+            source/app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: warn
+          retention-days: 3
       - name: Prepare unsigned signing request
         env:
           SOURCE_SHA: ${{ needs.select.outputs.sha }}
