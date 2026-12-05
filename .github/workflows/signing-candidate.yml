@@ -1,0 +1,158 @@
+name: Upstream signing candidate
+
+on:
+  repository_dispatch:
+    types: [source_pushed]
+  schedule:
+    - cron: '9,39 * * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild the current upstream commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-signing-candidate
+  cancel-in-progress: false
+
+jobs:
+  select:
+    if: github.repository == 'Ruslik31/Kaisoku' && github.ref == 'refs/heads/unstable-ci'
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      parser: ${{ steps.source.outputs.parser }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          python3 - <<'PY'
+          import base64,json,os,re,subprocess,tomllib
+          def api(path): return json.loads(subprocess.check_output(['gh','api',path],text=True))
+          sha=api('repos/glitch-228/Kaisoku/git/ref/heads/unstable')['object']['sha']
+          assert re.fullmatch('[0-9a-f]{40}',sha)
+          content=api('repos/glitch-228/Kaisoku/contents/gradle/libs.versions.toml?ref='+sha)
+          pin=tomllib.loads(base64.b64decode(content['content']).decode())['versions']['parsers']
+          assert re.fullmatch('[0-9a-f]{7,40}',pin)
+          parser=api('repos/glitch-228/kaisoku-parsers/commits/'+pin)['sha']
+          assert re.fullmatch('[0-9a-f]{40}',parser)
+          previous=subprocess.run(['gh','api','repos/Ruslik31/Kaisoku/git/ref/tags/signing-request-'+sha],capture_output=True,text=True)
+          build=previous.returncode!=0 or os.environ.get('REBUILD')=='true'
+          with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+              output.write('sha='+sha+'\nparser='+parser+'\nbuild='+str(build).lower()+'\n')
+          PY
+
+  release:
+    needs: select
+    if: needs.select.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: glitch-228/Kaisoku
+          ref: ${{ needs.select.outputs.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: glitch-228/kaisoku-parsers
+          ref: ${{ needs.select.outputs.parser }}
+          path: parsers
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Configure pinned local parsers
+        env:
+          TG_TOKEN: ${{ secrets.TG_BACKUP_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os,pathlib
+          root=pathlib.Path.cwd()
+          props='sdk.dir='+os.environ['ANDROID_HOME']+'\n'
+          token=os.environ.get('TG_TOKEN','')
+          if token: props+='tg_backup_bot_token='+token+'\n'
+          (root/'source/local.properties').write_text(props)
+          parser=(root/'parsers').as_posix()
+          (root/'local-parsers.init.gradle').write_text('''gradle.settingsEvaluated { settings ->
+              settings.includeBuild('%s') {
+                  name = 'signing-parsers'
+                  dependencySubstitution {
+                      substitute module('com.github.glitch-228:kaisoku-parsers') using project(':')
+                      substitute module('com.github.KotatsuApp:kotatsu-parsers') using project(':')
+                  }
+              }
+          }
+          ''' % parser)
+          PY
+      - name: Test and assemble unsigned release
+        working-directory: source
+        env:
+          JAVA_TOOL_OPTIONS: -XX:ActiveProcessorCount=4
+        run: |
+          ./gradlew -I ../local-parsers.init.gradle :signing-parsers:test :app:testDebugUnitTest :app:assembleRelease :app:lintRelease \
+            --no-daemon --no-parallel --max-workers=2 --console=plain \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            '-Dorg.gradle.jvmargs=-Xmx6g -XX:ActiveProcessorCount=4 -Dfile.encoding=UTF-8'
+      - name: Prepare unsigned signing request
+        env:
+          SOURCE_SHA: ${{ needs.select.outputs.sha }}
+          PARSER_SHA: ${{ needs.select.outputs.parser }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,shutil,subprocess
+          root=pathlib.Path('source/app/build/outputs/apk/release')
+          metadata=json.loads((root/'output-metadata.json').read_text())
+          assert metadata['applicationId']=='io.github.glitch228.kaisoku'
+          assert len(metadata['elements'])==1
+          item=metadata['elements'][0];apk=root/item['outputFile']
+          assert apk.name==item['outputFile'] and apk.is_file() and apk.stat().st_size<64*1024*1024
+          assert subprocess.check_output(['git','-C','source','rev-parse','HEAD'],text=True).strip()==os.environ['SOURCE_SHA']
+          out=pathlib.Path('signing-request');out.mkdir()
+          shutil.copyfile(apk,out/'unsigned.apk')
+          record=dict(format=1,repository=os.environ['GITHUB_REPOSITORY'],source_repository='glitch-228/Kaisoku',
+              source_sha=os.environ['SOURCE_SHA'],parser_sha=os.environ['PARSER_SHA'],
+              run_id=int(os.environ['GITHUB_RUN_ID']),run_attempt=int(os.environ['GITHUB_RUN_ATTEMPT']),
+              workflow_sha=os.environ['GITHUB_SHA'],package=metadata['applicationId'],
+              version=item['versionName'],code=item['versionCode'],apk='unsigned.apk',
+              sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),bytes=apk.stat().st_size)
+          (out/'request.json').write_text(json.dumps(record,sort_keys=True)+'\n')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kaisoku-signing-request
+          path: signing-request/*
+          if-no-files-found: error
+          retention-days: 7
+
+  record:
+    needs: [select, release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Mark the completed source request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.select.outputs.sha }}
+        run: |
+          python3 - <<'PY'
+          import json,os,re,subprocess
+          sha=os.environ['SOURCE_SHA'];workflow=os.environ['GITHUB_SHA'];repo='Ruslik31/Kaisoku'
+          ref='tags/signing-request-'+sha
+          old=subprocess.run(['gh','api','repos/'+repo+'/git/ref/'+ref],capture_output=True,text=True)
+          if old.returncode==0:
+              assert re.fullmatch('[0-9a-f]{40}',json.loads(old.stdout)['object']['sha'])
+          else:
+              subprocess.run(['gh','api','--method','POST','repos/'+repo+'/git/refs',
+                  '-f','ref=refs/'+ref,'-f','sha='+workflow],check=True)
+          PY

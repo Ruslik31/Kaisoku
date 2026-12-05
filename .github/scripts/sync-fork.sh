@@ -15,7 +15,7 @@ if ! git merge --no-edit "$upstream_sha"; then
   echo '::error::Upstream conflicts with unstable. Neither branch was changed.'
   exit 1
 fi
-for path in .github/workflows/build.yml .github/workflows/release.yml .github/workflows/sync-fork.yml .github/scripts/sync-fork.sh; do
+for path in .github/workflows/build.yml .github/workflows/release.yml .github/workflows/sync-fork.yml .github/workflows/signing-candidate.yml .github/scripts/sync-fork.sh; do
   if git cat-file -e "HEAD:$path" 2>/dev/null; then
     echo "::error::Clean unstable unexpectedly contains $path; refusing to publish."
     exit 1
@@ -26,8 +26,8 @@ if ! git merge --no-edit sync-clean; then
   echo '::error::Clean unstable conflicts with unstable-ci. Neither branch was changed.'
   exit 1
 fi
-if ! git diff --quiet sync-clean sync-ci -- . ':(exclude).github/workflows/build.yml' ':(exclude).github/workflows/release.yml' ':(exclude).github/workflows/sync-fork.yml' ':(exclude).github/scripts/sync-fork.sh'; then
-  echo '::error::The CI branch differs from unstable beyond the four CI files.'
+if ! git diff --quiet sync-clean sync-ci -- . ':(exclude).github/workflows/build.yml' ':(exclude).github/workflows/release.yml' ':(exclude).github/workflows/sync-fork.yml' ':(exclude).github/workflows/signing-candidate.yml' ':(exclude).github/scripts/sync-fork.sh'; then
+  echo '::error::The CI branch differs from unstable beyond the approved CI files.'
   exit 1
 fi
 if [[ "$dry_run" == false ]]; then
