@@ -52,6 +52,26 @@ jobs:
             echo "tg_backup_bot_token=$TG_TOKEN" >> local.properties
           fi
 
+      - name: Resolve parser dependency
+        id: parsers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PINNED=$(sed -n 's/^parsers = "\([^"]*\)"/\1/p' gradle/libs.versions.toml)
+          PARSERS_VERSION="$PINNED"
+          if [[ "$PINNED" != parsers-v2-* ]]; then
+            RELEASE_TAG=$(gh api --paginate "repos/glitch-228/kaisoku-parsers/tags?per_page=100" |
+              jq -r --arg pinned "$PINNED" '.[] | select(.commit.sha | startswith($pinned)) | .name' |
+              sed -n '1p')
+            if [ -n "$RELEASE_TAG" ]; then
+              PARSERS_VERSION="$RELEASE_TAG"
+            else
+              echo "::warning::No parser release tag matches $PINNED; using the pinned commit."
+            fi
+          fi
+          echo "Using parser version: $PARSERS_VERSION"
+          echo "version=$PARSERS_VERSION" >> "$GITHUB_OUTPUT"
+
       - name: Decode keystore
         env:
           KEYSTORE: ${{ secrets.KEYSTORE }}
@@ -63,7 +83,9 @@ jobs:
           echo "$KEYSTORE" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/keystore.jks"
 
       - name: Assemble release APK
-        run: ./gradlew :app:assembleRelease
+        env:
+          PARSERS_VERSION: ${{ steps.parsers.outputs.version }}
+        run: ./gradlew :app:assembleRelease "-DparsersVersionOverride=$PARSERS_VERSION"
 
       - name: Sign and name release APK
         # app/build.gradle has no signing config, so Gradle leaves the release APK unsigned.
