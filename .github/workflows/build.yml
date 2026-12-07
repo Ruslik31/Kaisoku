@@ -56,24 +56,39 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           PINNED=$(sed -n 's/^parsers = "\([^"]*\)"/\1/p' gradle/libs.versions.toml)
+          if [[ ! "$PINNED" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "::error::Expected a pinned parser commit SHA, got '$PINNED'."
+            exit 1
+          fi
           PARSERS_VERSION="$PINNED"
-          if [[ "$PINNED" != parsers-v2-* ]]; then
-            RELEASE_TAG=$(gh api --paginate "repos/glitch-228/kaisoku-parsers/tags?per_page=100" |
-              jq -r --arg pinned "$PINNED" '.[] | select(.commit.sha | startswith($pinned)) | .name' |
-              sed -n '1p')
-            if [ -n "$RELEASE_TAG" ]; then
-              PARSERS_VERSION="$RELEASE_TAG"
-            else
-              echo "::warning::No parser release tag matches $PINNED; using the pinned commit."
-            fi
+          RELEASE_TAG=$(gh api --paginate "repos/glitch-228/kaisoku-parsers/tags?per_page=100" |
+            jq -r --arg pinned "$PINNED" '.[] | select(.commit.sha | startswith($pinned)) | .name' |
+            sed -n '1p')
+          if [ -n "$RELEASE_TAG" ]; then
+            PARSERS_VERSION="$RELEASE_TAG"
+          else
+            echo "::warning::No parser release tag matches $PINNED; using the pinned commit."
           fi
           echo "Using parser version: $PARSERS_VERSION"
-          echo "version=$PARSERS_VERSION" >> "$GITHUB_OUTPUT"
+          echo "pin=$PINNED" >> "$GITHUB_OUTPUT"
+          cat > "$RUNNER_TEMP/parser-substitution.gradle" <<EOF
+          allprojects {
+            configurations.configureEach {
+              resolutionStrategy.eachDependency { details ->
+                if (details.requested.group == 'com.github.glitch-228' &&
+                    details.requested.name == 'kaisoku-parsers' &&
+                    details.requested.version == '$PINNED') {
+                  details.useVersion('$PARSERS_VERSION')
+                }
+              }
+            }
+          }
+          EOF
 
       - name: Unit tests
         env:
-          PARSERS_VERSION: ${{ steps.parsers.outputs.version }}
-        run: ./gradlew testDebugUnitTest "-DparsersVersionOverride=$PARSERS_VERSION"
+          PARSERS_PIN: ${{ steps.parsers.outputs.pin }}
+        run: ./gradlew testDebugUnitTest --init-script "$RUNNER_TEMP/parser-substitution.gradle" "-DparsersVersionOverride=$PARSERS_PIN"
 
       - name: Decode keystore
         env:
@@ -85,8 +100,8 @@ jobs:
 
       - name: Assemble debug APKs
         env:
-          PARSERS_VERSION: ${{ steps.parsers.outputs.version }}
-        run: ./gradlew :app:assembleDebug "-DparsersVersionOverride=$PARSERS_VERSION"
+          PARSERS_PIN: ${{ steps.parsers.outputs.pin }}
+        run: ./gradlew :app:assembleDebug --init-script "$RUNNER_TEMP/parser-substitution.gradle" "-DparsersVersionOverride=$PARSERS_PIN"
 
       - name: Sign debug APKs with the fork key
         # Without this the debug APKs carry the runner's throwaway debug key, which differs on
