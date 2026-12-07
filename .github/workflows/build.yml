@@ -50,7 +50,7 @@ jobs:
             echo "tg_backup_bot_token=$TG_TOKEN" >> local.properties
           fi
 
-      - name: Resolve parser dependency
+      - name: Resolve pinned parser source
         id: parsers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,34 +60,35 @@ jobs:
             echo "::error::Expected a pinned parser commit SHA, got '$PINNED'."
             exit 1
           fi
-          PARSERS_VERSION="$PINNED"
-          RELEASE_TAG=$(gh api --paginate "repos/glitch-228/kaisoku-parsers/tags?per_page=100" |
-            jq -r --arg pinned "$PINNED" '.[] | select(.commit.sha | startswith($pinned)) | .name' |
-            sed -n '1p')
-          if [ -n "$RELEASE_TAG" ]; then
-            PARSERS_VERSION="$RELEASE_TAG"
-          else
-            echo "::warning::No parser release tag matches $PINNED; using the pinned commit."
+          PARSER_SHA=$(gh api "repos/glitch-228/kaisoku-parsers/commits/$PINNED" --jq .sha)
+          if [[ ! "$PARSER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve parser commit '$PINNED'."
+            exit 1
           fi
-          echo "Using parser version: $PARSERS_VERSION"
+          echo "Using parser source commit: $PARSER_SHA"
           echo "pin=$PINNED" >> "$GITHUB_OUTPUT"
-          cat > "$RUNNER_TEMP/parser-substitution.gradle" <<EOF
-          allprojects {
-            configurations.configureEach {
-              resolutionStrategy.eachDependency { details ->
-                if (details.requested.group == 'com.github.glitch-228' &&
-                    details.requested.name == 'kaisoku-parsers' &&
-                    details.requested.version == '$PINNED') {
-                  details.useVersion('$PARSERS_VERSION')
-                }
+          echo "sha=$PARSER_SHA" >> "$GITHUB_OUTPUT"
+          cat > "$RUNNER_TEMP/parser-substitution.gradle" <<'EOF'
+          gradle.beforeSettings { settings ->
+            settings.includeBuild(System.getenv('PARSER_SOURCE_DIR')) {
+              dependencySubstitution {
+                substitute(module('com.github.glitch-228:kaisoku-parsers')).using(project(':'))
               }
             }
           }
           EOF
 
+      - uses: actions/checkout@v4
+        with:
+          repository: glitch-228/kaisoku-parsers
+          ref: ${{ steps.parsers.outputs.sha }}
+          path: parser-src
+          persist-credentials: false
+
       - name: Unit tests
         env:
           PARSERS_PIN: ${{ steps.parsers.outputs.pin }}
+          PARSER_SOURCE_DIR: ${{ github.workspace }}/parser-src
         run: ./gradlew testDebugUnitTest --init-script "$RUNNER_TEMP/parser-substitution.gradle" "-DparsersVersionOverride=$PARSERS_PIN"
 
       - name: Decode keystore
@@ -101,6 +102,7 @@ jobs:
       - name: Assemble debug APKs
         env:
           PARSERS_PIN: ${{ steps.parsers.outputs.pin }}
+          PARSER_SOURCE_DIR: ${{ github.workspace }}/parser-src
         run: ./gradlew :app:assembleDebug --init-script "$RUNNER_TEMP/parser-substitution.gradle" "-DparsersVersionOverride=$PARSERS_PIN"
 
       - name: Sign debug APKs with the fork key
