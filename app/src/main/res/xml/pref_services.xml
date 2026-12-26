@@ -132,21 +132,14 @@
             android:summary="@string/reading_time_estimation_summary"
             android:title="@string/reading_time_estimation" />
     </PreferenceScreen>
-    <PreferenceScreen
-        android:key="section_services_sync"
+    <Preference
+        android:fragment="org.koitharu.kotatsu.settings.SyncSettingsFragment"
+        android:key="sync_settings"
         android:title="@string/section_services_sync_title"
         android:summary="@string/section_services_sync_summary"
         android:persistent="false"
         app:iconSpaceReserved="false"
-        android:widgetLayout="@layout/preference_widget_section">
-        <extra
-            android:name="kaisoku_settings_section"
-            android:value="true" />
-        <PreferenceScreen
-            android:fragment="org.koitharu.kotatsu.settings.SyncSettingsFragment"
-            android:key="sync_settings"
-            android:title="@string/sync" />
-    </PreferenceScreen>
+        android:widgetLayout="@layout/preference_widget_section" />
     <PreferenceScreen
         android:key="section_services_libraries"
         android:title="@string/section_services_libraries_title"
