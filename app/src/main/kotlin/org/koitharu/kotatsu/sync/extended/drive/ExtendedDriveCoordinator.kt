@@ -100,6 +100,7 @@ internal class ExtendedDriveCoordinator(
                 }
             }
             guard()
+            if (resume && statuses.isEmpty()) return@withWriter store.result()
             val result = ExtendedDriveResult(if (statuses.values.all { it == ExtendedDriveStatus.SUCCESS }) {
                 ExtendedDriveStatus.SUCCESS
             } else ExtendedDriveStatus.PARTIAL, statuses)
@@ -215,7 +216,8 @@ internal class ExtendedDriveCoordinator(
 
     private fun classify(error: Exception): ExtendedDriveStatus = when (error) {
         is ExtendedDriveHttpException -> when (error.status) {
-            401, 403 -> ExtendedDriveStatus.SIGN_IN_REQUIRED
+            401 -> ExtendedDriveStatus.SIGN_IN_REQUIRED
+            403 -> if (error.failure.kind == org.koitharu.kotatsu.sync.drive.DriveFailureKind.STORAGE_FULL) ExtendedDriveStatus.QUOTA else ExtendedDriveStatus.REVIEW_REQUIRED
             413, 507 -> ExtendedDriveStatus.QUOTA
             else -> ExtendedDriveStatus.NETWORK_ERROR
         }

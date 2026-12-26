@@ -1,0 +1,36 @@
+<resources>
+    <string name="drive_account">Аккаунт Google Диска</string>
+    <string name="drive_change">Сменить аккаунт</string>
+    <string name="drive_use">Подключить и синхронизировать</string>
+    <string name="drive_consent">Объединить выбранные данные на устройстве с Google Диском аккаунта %1$s</string>
+    <string name="drive_manual">Только вручную</string>
+    <string name="drive_unmetered">Только сети без тарификации</string>
+    <string name="drive_status">Состояние синхронизации</string>
+    <string name="drive_details">Подробности синхронизации</string>
+    <string name="drive_revoke">Отозвать доступ Kaisoku</string>
+    <string name="drive_revoke_info">Google отзовёт все выданные Kaisoku разрешения для этого аккаунта.</string>
+    <string name="drive_disconnect_local">Отключить на этом устройстве</string>
+    <string name="drive_last_ok">Последняя успешная синхронизация: %1$s</string>
+    <string name="drive_retry_at">Следующая попытка: %1$s</string>
+    <string name="drive_empty">На паузе. Выберите данные для синхронизации.</string>
+    <string name="drive_wait_net">Ожидание сети без тарификации</string>
+    <string name="drive_extra_auto">Включать дополнительные данные в автообмен</string>
+    <string name="drive_extra_name">%1$s · дополнительно</string>
+    <string name="drive_space">Хранилище Google: занято %1$s, лимит %2$s</string>
+    <string name="drive_inspect_space">Проверить место на Диске</string>
+    <string name="drive_select_first">Выберите Google Диск как поставщика синхронизации</string>
+    <string name="drive_ready">Готово к синхронизации</string>
+    <string name="drive_master_off">Автосинхронизация Android выключена</string>
+    <string name="drive_storage_full">Хранилище Google заполнено. Освободите место и повторите.</string>
+    <string name="drive_throttle">Google временно ограничил частоту запросов</string>
+    <string name="drive_project_limit">Приложение исчерпало квоту Google API</string>
+    <string name="drive_permission">Требуется разрешение на доступ к Google Диску</string>
+    <string name="drive_org">Доступ ограничен политикой организации</string>
+    <string name="drive_setup">Проверьте сервисы Google Play и настройки Drive API для этой сборки</string>
+    <string name="drive_too_big">Google отклонил размер отправляемых данных</string>
+    <string name="drive_transient">Временная ошибка сети или Google Диска</string>
+    <string name="drive_file_limit">Превышен лимит размера данных Kaisoku</string>
+    <string name="drive_local_space">Недостаточно места на устройстве</string>
+    <string name="drive_unknown">Сбой синхронизации. Операция и код указаны в диагностике.</string>
+    <string name="drive_request_access">Подтвердите вход в Google Диск</string>
+</resources>

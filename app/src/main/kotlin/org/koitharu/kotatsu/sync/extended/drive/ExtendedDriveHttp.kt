@@ -33,6 +33,7 @@ internal class ExtendedDriveHttp(
     publicClient: OkHttpClient,
     private val api: HttpUrl = "https://www.googleapis.com/drive/v3/".toHttpUrl(),
     private val upload: HttpUrl = "https://www.googleapis.com/upload/drive/v3/".toHttpUrl(),
+    private val cacheDirectory: java.io.File? = null,
 ) : ExtendedDriveTransport {
     private val client = OkHttpClient.Builder().dns(publicClient.dns).proxy(publicClient.proxy)
         .proxySelector(publicClient.proxySelector).cookieJar(CookieJar.NO_COOKIES).cache(null)
@@ -108,6 +109,20 @@ internal class ExtendedDriveHttp(
     }
 
     override suspend fun download(session: ExtendedDriveSession, file: ExtendedDriveFile): ByteArray {
+        session.checkCurrent()
+        val cached = cacheDirectory?.let { dir ->
+            dir.mkdirs()
+            java.io.File(dir, org.koitharu.kotatsu.sync.drive.driveCacheKey(
+                "${session.permissionId}/${file.id}/${file.version}/${file.descriptor.sha256}"))
+        }
+        if (cached?.isFile == true && cached.length() == file.descriptor.bytes.toLong()) {
+            val bytes = cached.readBytes()
+            if (ExtendedDriveProtocol.hash(bytes) == file.descriptor.sha256 && ExtendedDriveProtocol.md5(bytes) == file.md5) {
+                cached.setLastModified(System.currentTimeMillis())
+                session.checkCurrent()
+                return bytes
+            }
+        }
         val before = metadata(session, file.id)
         check(before == file) { "Drive replica changed before download" }
         val response = execute(session, Request.Builder().url(api.resolve("files/${file.id}")!!.newBuilder()
@@ -118,6 +133,11 @@ internal class ExtendedDriveHttp(
         BoundedJson.validateObject(bytes, ExtendedDriveProtocol.MAX_BYTES)
         check(metadata(session, file.id) == file) { "Drive replica changed during download" }
         session.checkCurrent()
+        if (cached != null) {
+            val temp = java.io.File.createTempFile("verified-", ".tmp", cached.parentFile)
+            try { temp.writeBytes(bytes); org.koitharu.kotatsu.sync.drive.replaceDriveFile(temp, cached) }
+            finally { temp.delete() }
+        }
         return bytes
     }
 
@@ -170,6 +190,8 @@ internal class ExtendedDriveHttp(
         transfers.withPermit {
             val guard = Guard(currentCoroutineContext(), checkCurrent)
             guard.check()
+            val stats = org.koitharu.kotatsu.sync.drive.DriveRunStats.current.get()
+            stats?.let { it.requests++; if (request.method == "PUT") it.uploaded += request.body?.contentLength() ?: 0 }
             val guarded = request.newBuilder().header("Authorization", "Bearer $token")
                 .header("Accept-Encoding", "identity").header("Cache-Control", "no-store")
                 .tag(Guard::class.java, guard).build()
@@ -198,7 +220,7 @@ internal class ExtendedDriveHttp(
                                     }
                                 }
                                 guard.check()
-                                Reply(it.code, output.toByteArray(), it.header("Location"))
+                                Reply(it.code, output.toByteArray(), it.header("Location"), it.header("Retry-After"))
                             }
                             if (continuation.isActive) continuation.resume(value)
                         } catch (error: Exception) {
@@ -208,6 +230,7 @@ internal class ExtendedDriveHttp(
                 })
             }
             guard.check()
+            if (request.url.queryParameter("alt") == "media") stats?.let { it.downloaded += result.bytes.size }
             result
         }
 
@@ -218,8 +241,15 @@ internal class ExtendedDriveHttp(
             catch (error: Exception) { throw IOException("Drive session changed", error) }
         }
     }
-    private data class Reply(val status: Int, val bytes: ByteArray, val location: String?) {
-        fun requireSuccess(): Reply = also { if (status !in 200..299) throw ExtendedDriveHttpException(status) }
+    private data class Reply(val status: Int, val bytes: ByteArray, val location: String?, val retry: String?) {
+        fun requireSuccess(): Reply = also {
+            if (status !in 200..299) {
+                val error = org.koitharu.kotatsu.sync.drive.DriveApiException.parse(status,
+                    bytes.decodeToString(0, minOf(bytes.size, 16384)), retry, "extended")
+                if (status != 409) org.koitharu.kotatsu.sync.drive.DriveRunStats.current.get()?.lastFailure = error
+                throw ExtendedDriveHttpException(status, error)
+            }
+        }
     }
     companion object {
         private val transfers = Semaphore(2)

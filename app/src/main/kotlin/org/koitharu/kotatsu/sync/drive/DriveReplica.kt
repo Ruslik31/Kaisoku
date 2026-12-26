@@ -129,7 +129,9 @@ object DriveReplicaCodec {
 
     fun write(file: File, replica: DriveReplica) {
         GZIPOutputStream(file.outputStream().buffered()).use { output ->
-            output.write(json.encodeToString(DriveReplica.serializer(), replica).toByteArray(Charsets.UTF_8))
+            val bytes = json.encodeToString(DriveReplica.serializer(), replica).toByteArray(Charsets.UTF_8)
+            if (bytes.size > MAX_BYTES) throw DriveSizeException("replica", bytes.size.toLong(), MAX_BYTES.toLong())
+            output.write(bytes)
         }
     }
 
@@ -151,7 +153,7 @@ object DriveReplicaCodec {
         while (true) {
             val count = read(buffer, 0, minOf(buffer.size, max - output.size() + 1))
             if (count < 0) return output.toByteArray()
-            check(output.size() + count <= max) { "Google Drive payload is too large" }
+            if (output.size() + count > max) throw DriveSizeException("payload", (output.size() + count).toLong(), max.toLong())
             output.write(buffer, 0, count)
         }
     }

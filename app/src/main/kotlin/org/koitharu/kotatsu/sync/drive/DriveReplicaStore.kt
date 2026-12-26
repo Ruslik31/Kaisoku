@@ -149,7 +149,7 @@ class DriveReplicaStore @Inject constructor(
                         authoritativeRecords = true,
                         preserveSettingsKeys = existingNetworkSettingsKeys(appSettings.getAllValues()),
                         mergedMangaIds = mergedMangaIds)
-                    check(result.isAllSuccess) { result.failures.firstOrNull()?.message ?: "Could not apply Google Drive replica" }
+                    if (!result.isAllSuccess) throw result.failures.firstOrNull() ?: IllegalStateException("Could not apply Google Drive replica")
                 }
             } finally {
                 backup.delete()
@@ -177,10 +177,8 @@ class DriveReplicaStore @Inject constructor(
     }
 
     suspend fun writeCompatibilityBackup(file: File, replica: DriveReplica) = database.withTransaction {
-        val sections = BackupSection.entries.filterTo(hashSetOf()) { !it.isExtended && it.entryName in replica.sections }
-        ZipOutputStream(file.outputStream().buffered()).use {
-            backupRepository.createBackup(it, null, sections, includeCustomCovers = true)
-        }
+        val db = database.openHelper.readableDatabase
+        DriveReplicaBackup.write(file, replica.records) { uid -> categoryId(db, uid) }
     }
 
     fun replicaSourceSettings(replica: DriveReplica): Map<String, Map<String, String>> = replica.records

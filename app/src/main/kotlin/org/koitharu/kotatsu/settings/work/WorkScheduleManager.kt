@@ -25,7 +25,6 @@ class WorkScheduleManager @Inject constructor(
     private val syncBackendSettings: SyncBackendSettings,
     private val googleDriveScheduler: GoogleDriveWorker.Scheduler,
     private val serverExtendedScheduler: org.koitharu.kotatsu.sync.extended.appserver.ServerExtendedWorker.Scheduler,
-    private val extendedDriveScheduler: org.koitharu.kotatsu.sync.extended.drive.ExtendedDriveWorker.Scheduler,
     private val communityReplyScheduler: org.koitharu.kotatsu.community.work.CommunityReplyWorker.Scheduler,
 ) : SharedPreferences.OnSharedPreferenceChangeListener {
 
@@ -59,13 +58,7 @@ class WorkScheduleManager @Inject constructor(
             updateWorkerImpl(suggestionScheduler, settings.isSuggestionsEnabled, false)
             updateWorkerImpl(communityReplyScheduler, settings.isCommunityReplyChecksEnabled, false)
             vaultScheduler.schedule()
-            val driveEnabled = syncBackendSettings.backend == SyncBackend.GOOGLE_DRIVE
-            updateWorkerImpl(googleDriveScheduler, driveEnabled, driveEnabled)
-            if (driveEnabled && syncBackendSettings.isSyncOnStart) googleDriveScheduler.startNow()
-            if (driveEnabled) {
-                extendedDriveScheduler.schedule()
-                extendedDriveScheduler.startOnLaunch()
-            } else extendedDriveScheduler.unschedule()
+            googleDriveScheduler.initialize()
             if (syncBackendSettings.backend == SyncBackend.KAISOKU_SERVER) {
                 serverExtendedScheduler.schedule()
                 serverExtendedScheduler.startOnLaunch()

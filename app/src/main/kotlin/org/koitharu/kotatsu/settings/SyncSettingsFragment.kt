@@ -32,6 +32,8 @@ import org.koitharu.kotatsu.sync.drive.DriveAuthorization
 import org.koitharu.kotatsu.sync.drive.DriveAuthorizationErrorPolicy
 import org.koitharu.kotatsu.sync.drive.DriveContentSection
 import org.koitharu.kotatsu.sync.drive.DriveSyncProgress
+import org.koitharu.kotatsu.sync.drive.GoogleDriveApi
+import org.koitharu.kotatsu.sync.extended.drive.ExtendedDriveProtocol
 import org.koitharu.kotatsu.sync.drive.GoogleDriveAuth
 import org.koitharu.kotatsu.sync.drive.GoogleDriveSyncRepository
 import org.koitharu.kotatsu.sync.drive.GoogleDriveWorker
@@ -62,17 +64,19 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
     lateinit var serverExtendedRepository: org.koitharu.kotatsu.sync.extended.appserver.ServerExtendedSyncRepository
     @Inject
     lateinit var extendedDriveRepository: org.koitharu.kotatsu.sync.extended.drive.ExtendedDriveRepository
-    @Inject
-    lateinit var extendedDriveScheduler: org.koitharu.kotatsu.sync.extended.drive.ExtendedDriveWorker.Scheduler
+
 
     private val driveAuthorizationLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
     ) { result ->
-        try {
-            driveAuth.authorizationFromIntent(result.data)
-            activateDrive(startNow = true)
-        } catch (e: Throwable) {
-            handleDriveAuthorizationError(e)
+        if (result.resultCode == android.app.Activity.RESULT_OK) driveAction {
+            confirmAccount(driveAuth.authorizationFromIntent(result.data).value)
+        }
+    }
+
+    private fun driveAction(block: suspend () -> Unit) {
+        viewLifecycleScope.launch {
+            try { block() } catch (e: Exception) { handleDriveAuthorizationError(e) }
         }
     }
 
@@ -86,7 +90,7 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
         bindProviderControls()
         bindSummaries()
         viewLifecycleScope.launch {
-            driveRepository.progress.collect { progress -> bindDriveProgress(progress) }
+            driveRepository.progress.collect { progress -> if (progress.stage == DriveSyncProgress.Stage.IDLE) bindDriveSummary() else bindDriveProgress(progress) }
         }
     }
 
@@ -97,18 +101,23 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
 
     override fun onPreferenceTreeClick(preference: Preference): Boolean {
         return when (preference.key) {
-            SyncBackendSettings.KEY_DRIVE_AUTHORIZE -> {
-                authorizeDrive()
+            SyncBackendSettings.KEY_DRIVE_AUTHORIZE -> { authorizeDrive(); true }
+            SyncBackendSettings.KEY_DRIVE_SYNC_NOW -> { enqueueDrive(); true }
+            SyncBackendSettings.KEY_DRIVE_DISCONNECT -> { selectBackend(SyncBackend.NONE); true }
+            "drive_resume" -> {
+                MaterialAlertDialogBuilder(requireContext()).setMessage(R.string.extended_drive_resume_description)
+                    .setPositiveButton(android.R.string.ok) { _, _ -> enqueueDrive(resume = true) }
+                    .setNegativeButton(android.R.string.cancel, null).show()
                 true
             }
-
-            SyncBackendSettings.KEY_DRIVE_SYNC_NOW -> {
-                authorizeDrive()
-                true
-            }
-
-            SyncBackendSettings.KEY_DRIVE_DISCONNECT -> {
-                selectBackend(SyncBackend.NONE)
+            "drive_details" -> { showDetails(); true }
+            "drive_revoke" -> {
+                MaterialAlertDialogBuilder(requireContext()).setMessage(R.string.drive_revoke_info)
+                    .setPositiveButton(R.string.drive_revoke) { _, _ -> driveAction {
+                        val email = backendSettings.accountEmail ?: return@driveAction authorizeDrive()
+                        driveAuth.revoke(email)
+                        selectBackend(SyncBackend.NONE)
+                    } }.setNegativeButton(android.R.string.cancel, null).show()
                 true
             }
 
@@ -224,17 +233,41 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
                 true
             }
         }
-        findPreference<MultiSelectListPreference>(SyncBackendSettings.KEY_DRIVE_CONTENT)?.run {
-            values = backendSettings.contentSections.mapTo(hashSetOf()) { it.name }
-            setOnPreferenceChangeListener { _, value ->
-                @Suppress("UNCHECKED_CAST")
-                val names = value as Set<String>
-                backendSettings.contentSections = names.mapNotNullTo(hashSetOf()) {
-                    runCatching { DriveContentSection.valueOf(it) }.getOrNull()
-                }
-                true
+        val sections = findPreference<MultiSelectListPreference>(SyncBackendSettings.KEY_DRIVE_CONTENT)!!
+        sections.entryValues = sectionKeys().toTypedArray()
+        sections.entries = sectionLabels().toTypedArray()
+        sections.setOnPreferenceChangeListener { _, raw ->
+            val owner = backendSettings.permissionId ?: return@setOnPreferenceChangeListener false
+            val keys = (raw as Set<*>).filterIsInstance<String>().toSet()
+            driveAction {
+                val account = GoogleDriveApi.DriveUser(owner, backendSettings.accountName, backendSettings.accountEmail)
+                val automatic = withContext(Dispatchers.IO) { extendedDriveRepository.storage.configuration().automatic }
+                applySelection(account, keys, automatic)
+                driveScheduler.schedule()
+                bindSummaries()
             }
+            false
         }
+        findPreference<SwitchPreferenceCompat>("drive_extra_auto")?.setOnPreferenceChangeListener { _, raw ->
+            driveAction {
+                backendSettings.invalidate()
+                withContext(Dispatchers.IO) { extendedDriveRepository.storage.setAutomatic(raw as Boolean) }
+                driveScheduler.schedule()
+                bindSummaries()
+            }
+            false
+        }
+    }
+
+    private fun sectionKeys() = DriveContentSection.entries.map { it.name } + ExtendedDriveProtocol.namespaces
+    private fun sectionLabels() = resources.getStringArray(R.array.drive_content_sections).toList() +
+        listOf(R.string.extended_drive_chapters, R.string.extended_drive_links, R.string.extended_drive_metadata,
+            R.string.extended_drive_libraries, R.string.extended_drive_imports).map { getString(R.string.drive_extra_name, getString(it)) }
+
+    private suspend fun applySelection(user: GoogleDriveApi.DriveUser, keys: Set<String>, automatic: Boolean) {
+        backendSettings.invalidate()
+        backendSettings.contentSections = DriveContentSection.entries.filterTo(hashSetOf()) { it.name in keys }
+        extendedDriveRepository.configure(user, keys.intersect(ExtendedDriveProtocol.namespaces), automatic)
     }
 
     private fun selectServerBackend() {
@@ -250,8 +283,8 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
     }
 
     private fun selectBackend(backend: SyncBackend) {
-        extendedDriveRepository.invalidateAuthorization()
         backendSettings.backend = backend
+        if (backend != SyncBackend.GOOGLE_DRIVE) backendSettings.forgetAccount()
         val am = AccountManager.get(requireContext())
         val account = am.getAccountsByType(getString(R.string.account_type_sync)).firstOrNull()
         if (account != null) syncController.setEnabled(
@@ -261,9 +294,6 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
         )
         viewLifecycleScope.launch(Dispatchers.Default) {
             if (backend == SyncBackend.GOOGLE_DRIVE) driveScheduler.schedule() else driveScheduler.unschedule()
-            if (backend == SyncBackend.GOOGLE_DRIVE) extendedDriveScheduler.schedule()
-            else extendedDriveScheduler.unschedule()
-            if (backend == SyncBackend.NONE) extendedDriveRepository.disable()
             if (backend == SyncBackend.KAISOKU_SERVER) serverExtendedScheduler.schedule()
             else serverExtendedScheduler.unschedule()
             if (backend == SyncBackend.KAISOKU_SERVER) syncController.requestFullSync()
@@ -271,59 +301,123 @@ class SyncSettingsFragment : BasePreferenceFragment(R.string.sync_settings), Fra
         bindSummaries()
     }
 
-    private fun activateDrive(startNow: Boolean) {
-        selectBackend(SyncBackend.GOOGLE_DRIVE)
-        if (startNow) viewLifecycleScope.launch(Dispatchers.Default) {
-            driveScheduler.startNow()
-            withContext(Dispatchers.Main) {
-                Snackbar.make(listView, R.string.drive_sync_queued, Snackbar.LENGTH_SHORT).show()
-            }
+    private fun enqueueDrive(resume: Boolean = false) = driveAction {
+        if (backendSettings.permissionId == null) { authorizeDrive(); return@driveAction }
+        driveScheduler.startNow(resume = resume)
+        bindSummaries()
+        Snackbar.make(listView, R.string.drive_sync_queued, Snackbar.LENGTH_SHORT).show()
+    }
+
+    private fun authorizeDrive() = driveAction {
+        when (val result = driveAuth.authorize(requireActivity(), choose = true)) {
+            is DriveAuthorization.Token -> confirmAccount(result.value)
+            is DriveAuthorization.Resolution -> driveAuthorizationLauncher.launch(IntentSenderRequest.Builder(result.pendingIntent).build())
         }
     }
 
-    private fun authorizeDrive() {
-        extendedDriveRepository.invalidateAuthorization()
-        viewLifecycleScope.launch {
-            try {
-                when (val authorization = driveAuth.authorize(requireActivity())) {
-                    is DriveAuthorization.Token -> activateDrive(startNow = true)
-                    is DriveAuthorization.Resolution -> {
-                        driveAuthorizationLauncher.launch(IntentSenderRequest.Builder(authorization.pendingIntent).build())
-                    }
-                }
-            } catch (e: Throwable) {
-                handleDriveAuthorizationError(e)
+    private suspend fun confirmAccount(token: String) {
+        val user = driveRepository.profile(token)
+        val old = withContext(Dispatchers.IO) { extendedDriveRepository.storage.configuration() }
+        val allowed = old.permissionId == user.permissionId && old.enabled
+        val keys = sectionKeys()
+        val chosen = backendSettings.contentSections.mapTo(hashSetOf()) { it.name }
+        if (allowed) chosen += old.namespaces
+        val expected = backendSettings.generation
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(getString(R.string.drive_consent, user.emailAddress ?: user.displayName ?: user.permissionId))
+            .setMultiChoiceItems(sectionLabels().toTypedArray(), BooleanArray(keys.size) { keys[it] in chosen }) { _, index, checked ->
+                if (checked) chosen.add(keys[index]) else chosen.remove(keys[index])
             }
-        }
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.drive_use) { _, _ -> driveAction {
+                if (backendSettings.generation != expected) return@driveAction
+                driveScheduler.unschedule()
+                backendSettings.connect(user)
+                applySelection(user, chosen, allowed && old.automatic)
+                selectBackend(SyncBackend.GOOGLE_DRIVE)
+                if (chosen.isNotEmpty()) driveScheduler.startNow()
+            } }.show()
     }
 
     private fun rescheduleDrive() {
-        if (backendSettings.backend != SyncBackend.GOOGLE_DRIVE) return
-        viewLifecycleScope.launch(Dispatchers.Default) {
-            driveScheduler.schedule()
-            extendedDriveScheduler.schedule()
-        }
+        if (backendSettings.backend == SyncBackend.GOOGLE_DRIVE) driveAction { driveScheduler.schedule(); bindSummaries() }
     }
 
     private fun bindDriveSummary() {
-        findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_AUTHORIZE)?.summary = when {
-            backendSettings.accountEmail != null -> getString(R.string.drive_connected_as, backendSettings.accountEmail)
-            backendSettings.backend == SyncBackend.GOOGLE_DRIVE -> getString(R.string.drive_connected_pending)
-            else -> null
+        val active = backendSettings.backend == SyncBackend.GOOGLE_DRIVE
+        findPreference<Preference>("sync_drive_category")?.isVisible = active
+        findPreference<Preference>("sync_server_category")?.isVisible = backendSettings.backend == SyncBackend.KAISOKU_SERVER
+        findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_AUTHORIZE)?.apply {
+            setTitle(if (backendSettings.permissionId == null) R.string.drive_connect else R.string.drive_change)
+            summary = backendSettings.accountEmail ?: backendSettings.accountName
         }
-        findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_SYNC_NOW)?.isEnabled =
-            backendSettings.backend == SyncBackend.GOOGLE_DRIVE
-        findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_DISCONNECT)?.isEnabled =
-            backendSettings.backend == SyncBackend.GOOGLE_DRIVE
+        findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_SYNC_ON_START)?.isEnabled = backendSettings.intervalMinutes > 0
+        if (!active) return
+        val generation = backendSettings.generation
+        driveAction {
+            val (config, pending) = withContext(Dispatchers.IO) {
+                val config = extendedDriveRepository.storage.configuration()
+                config to (backendSettings.permissionId?.let { extendedDriveRepository.hasPending(it) } == true)
+            }
+            if (generation != backendSettings.generation) return@driveAction
+            val extra = config.enabled && config.permissionId == backendSettings.permissionId
+            val selected = backendSettings.contentSections.mapTo(hashSetOf()) { it.name }
+            if (extra) selected += config.namespaces
+            findPreference<MultiSelectListPreference>(SyncBackendSettings.KEY_DRIVE_CONTENT)?.apply {
+                values = selected
+                summary = sectionKeys().zip(sectionLabels()).filter { it.first in selected }.joinToString(", ") { it.second }
+            }
+            findPreference<SwitchPreferenceCompat>("drive_extra_auto")?.apply {
+                isVisible = extra && backendSettings.intervalMinutes > 0
+                isChecked = config.automatic
+            }
+            findPreference<Preference>("drive_resume")?.isVisible = pending
+            findPreference<Preference>("drive_revoke")?.isVisible = backendSettings.accountEmail != null
+            findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_SYNC_NOW)?.isEnabled = selected.isNotEmpty()
+            bindDriveProgress(driveRepository.progress.value, selected.isEmpty())
+        }
     }
 
-    private fun bindDriveProgress(progress: DriveSyncProgress) {
-        val preference = findPreference<Preference>(SyncBackendSettings.KEY_DRIVE_SYNC_NOW) ?: return
-        preference.summary = if (progress.stage == DriveSyncProgress.Stage.IDLE) {
-            backendSettings.lastSyncError
-        } else {
-            getString(R.string.google_drive_sync)
+    private fun bindDriveProgress(progress: DriveSyncProgress, empty: Boolean = false) {
+        val text = mutableListOf<String>()
+        val stage = when (progress.stage) {
+            DriveSyncProgress.Stage.AUTHORIZING -> R.string.drive_sync_authorizing
+            DriveSyncProgress.Stage.DOWNLOADING -> R.string.drive_sync_downloading
+            DriveSyncProgress.Stage.MERGING -> R.string.drive_sync_merging
+            DriveSyncProgress.Stage.PREPARING -> R.string.drive_sync_preparing
+            DriveSyncProgress.Stage.UPLOADING -> R.string.drive_sync_uploading
+            DriveSyncProgress.Stage.IDLE -> null
         }
+        val date = java.text.DateFormat.getDateTimeInstance()
+        if (stage != null) text += getString(stage)
+        else if (empty) text += getString(R.string.drive_empty)
+        else {
+            backendSettings.lastSyncError?.let(text::add)
+            if (backendSettings.retryAt > System.currentTimeMillis())
+                text += getString(R.string.drive_retry_at, date.format(java.util.Date(backendSettings.retryAt)))
+            if (backendSettings.isWifiOnly && requireContext().getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered)
+                text += getString(R.string.drive_wait_net)
+            if (backendSettings.intervalMinutes > 0 && !android.content.ContentResolver.getMasterSyncAutomatically())
+                text += getString(R.string.drive_master_off)
+        }
+        if (backendSettings.lastSyncTimestamp > 0)
+            text += getString(R.string.drive_last_ok, date.format(java.util.Date(backendSettings.lastSyncTimestamp)))
+        findPreference<Preference>("drive_status")?.summary = text.joinToString("\n").ifEmpty { getString(R.string.drive_ready) }
+    }
+
+    private fun showDetails() {
+        val report = backendSettings.diagnostic.ifBlank { getString(R.string.drive_ready) }
+        MaterialAlertDialogBuilder(requireContext()).setTitle(R.string.drive_details).setMessage(report)
+            .setPositiveButton(R.string.close, null)
+            .setNeutralButton(R.string.copy) { _, _ -> requireContext().copyToClipboard(getString(R.string.google_drive), report) }
+            .setNegativeButton(R.string.drive_inspect_space) { _, _ -> driveAction {
+                val quota = driveRepository.storageQuota()
+                fun size(value: String?) = value?.toLongOrNull()?.let { android.text.format.Formatter.formatFileSize(requireContext(), it) }
+                    ?: getString(R.string.unknown)
+                MaterialAlertDialogBuilder(requireContext()).setTitle(R.string.drive_inspect_space)
+                    .setMessage(getString(R.string.drive_space, size(quota?.usage), size(quota?.limit)))
+                    .setPositiveButton(R.string.close, null).show()
+            } }.show()
     }
 
     private fun handleDriveAuthorizationError(error: Throwable) {

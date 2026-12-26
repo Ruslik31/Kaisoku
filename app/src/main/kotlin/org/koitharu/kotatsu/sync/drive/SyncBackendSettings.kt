@@ -47,13 +47,90 @@ class SyncBackendSettings @Inject constructor(
 ) {
 
 	private val recordingLock = Any()
+    private val options = context.getSharedPreferences("google_drive_options", Context.MODE_PRIVATE)
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    init {
+        if (!options.contains("migrated")) options.edit {
+            if (prefs.contains(KEY_INTERVAL)) putInt(KEY_INTERVAL, prefs.getInt(KEY_INTERVAL, 360))
+            if (prefs.contains(KEY_WIFI_ONLY)) putBoolean(KEY_WIFI_ONLY, prefs.getBoolean(KEY_WIFI_ONLY, false))
+            if (prefs.contains(KEY_SYNC_ON_START)) putBoolean(KEY_SYNC_ON_START, prefs.getBoolean(KEY_SYNC_ON_START, true))
+            prefs.getStringSet(KEY_CONTENT_SECTIONS, null)?.let { putStringSet(KEY_CONTENT_SECTIONS, it) }
+            putBoolean("migrated", true)
+        }
+    }
+
+    val generation: String get() = prefs.getString("generation", "legacy") ?: "legacy"
+    val permissionId: String? get() = prefs.getString("permission", null)
+    val journalAccount: String get() = checkNotNull(prefs.getString("journal_account", null))
+    val retryAt: Long get() = prefs.getLong("retry_at", 0)
+    val failures: Int get() = prefs.getInt("failures", 0)
+    val blocked: Boolean get() = prefs.getBoolean("blocked", false)
+    val diagnostic: String get() = prefs.getString("report", "").orEmpty()
+    val waitingReason: String? get() = prefs.getString("waiting", null)
+    var pendingReason: String?
+        get() = prefs.getString("queue_reason", null)
+        set(value) = prefs.edit { putString("queue_reason", value) }
+
+    @Synchronized fun invalidate() = prefs.edit(commit = true) {
+        putString("generation", UUID.randomUUID().toString())
+        remove("retry_at"); remove("failures"); remove("blocked"); remove("waiting"); remove("queue_reason")
+    }
+
+    @Synchronized fun connect(user: GoogleDriveApi.DriveUser) {
+        require(user.permissionId.isNotBlank())
+        val same = permissionId == user.permissionId
+        val migrated = permissionId == null && accountEmail != null && accountEmail.equals(user.emailAddress, true)
+        val journal = if (same) journalAccount else if (migrated) checkNotNull(accountEmail).lowercase()
+            else "drive/" + user.permissionId
+        invalidate()
+        prefs.edit(commit = true) {
+            putString("permission", user.permissionId); putString("journal_account", journal)
+            putString(KEY_ACCOUNT_EMAIL, user.emailAddress); putString(KEY_ACCOUNT_NAME, user.displayName)
+            remove(KEY_LAST_ERROR)
+            if (!same && !migrated) { remove(KEY_LAST_SYNC); remove("report") }
+            remove("upload_session"); remove("upload_path")
+        }
+    }
+
+    @Synchronized fun acceptLegacy(user: GoogleDriveApi.DriveUser, expected: String): Boolean {
+        if (generation != expected || backend != SyncBackend.GOOGLE_DRIVE) return false
+        if (permissionId != null) return permissionId == user.permissionId
+        val email = accountEmail ?: return false
+        if (!email.equals(user.emailAddress, true) || user.permissionId.isBlank()) return false
+        prefs.edit(commit = true) { putString("permission", user.permissionId); putString("journal_account", email.lowercase()) }
+        return true
+    }
+
+    @Synchronized fun forgetAccount() {
+        invalidate()
+        prefs.edit(commit = true) {
+            for (key in listOf("permission", "journal_account", KEY_ACCOUNT_EMAIL, KEY_ACCOUNT_NAME,
+                KEY_LAST_ERROR, KEY_LAST_SYNC, "report")) remove(key)
+        }
+    }
+
+    @Synchronized fun record(expected: String, message: String?, report: String, next: Long = 0,
+        pause: Boolean = false, success: Boolean = false) {
+        if (generation != expected) return
+        prefs.edit {
+            putString(KEY_LAST_ERROR, message); putString("report", report)
+            putLong("retry_at", next); putBoolean("blocked", pause)
+            putInt("failures", if (message == null) 0 else failures + 1)
+            remove("queue_reason")
+            if (success) putLong(KEY_LAST_SYNC, System.currentTimeMillis())
+        }
+    }
+
 
 	var backend: SyncBackend
 		get() = prefs.getString(KEY_BACKEND, null)?.let { runCatching { SyncBackend.valueOf(it) }.getOrNull() }
 			?: migrateBackend()
 		set(value) {
-            prefs.edit { putString(KEY_BACKEND, value.name) }
+            if (prefs.getString(KEY_BACKEND, null) != value.name) {
+                invalidate()
+                prefs.edit(commit = true) { putString(KEY_BACKEND, value.name) }
+            }
             processLifecycleScope.launch(Dispatchers.IO) {
                 val db = database.get().openHelper.writableDatabase
                 synchronized(recordingLock) {
@@ -63,36 +140,50 @@ class SyncBackendSettings @Inject constructor(
             }
         }
 
-	var accountEmail: String?
-		get() = prefs.getString(KEY_ACCOUNT_EMAIL, null)
-		set(value) = prefs.edit { putString(KEY_ACCOUNT_EMAIL, value) }
+    val accountEmail: String? get() = prefs.getString(KEY_ACCOUNT_EMAIL, null)
+    val accountName: String? get() = prefs.getString(KEY_ACCOUNT_NAME, null)
 
-	var accountName: String?
-		get() = prefs.getString(KEY_ACCOUNT_NAME, null)
-		set(value) = prefs.edit { putString(KEY_ACCOUNT_NAME, value) }
-
-	val deviceId: String
-		get() = prefs.getString(KEY_DEVICE_ID, null) ?: UUID.randomUUID().toString().also { value ->
-			prefs.edit { putString(KEY_DEVICE_ID, value) }
-		}
+    val deviceId: String by lazy {
+        val file = File(context.noBackupFilesDir, "drive-writer-id")
+        if (file.exists()) UUID.fromString(file.readText()).toString() else {
+            // Room's private replica journal is not part of Android's data-transfer backup.
+            val old = prefs.getString(KEY_DEVICE_ID, null)?.let { runCatching { UUID.fromString(it) }.getOrNull() }
+            val local = old != null && database.get().openHelper.readableDatabase.query(
+                "SELECT 1 FROM ${DriveReplicaJournal.RECORDS} WHERE instr(json, ?) > 0 LIMIT 1",
+                arrayOf("\"author\":\"$old\""),
+            ).use { it.moveToFirst() }
+            val id = if (local) old.toString() else UUID.randomUUID().toString()
+            val temp = File.createTempFile("device-", ".tmp", context.noBackupFilesDir)
+            try {
+                temp.writeText(id)
+                java.nio.file.Files.move(temp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } finally { temp.delete() }
+            id
+        }
+    }
 
 	var intervalMinutes: Int
-		get() = prefs.getInt(KEY_INTERVAL, 360)
-		set(value) = prefs.edit { putInt(KEY_INTERVAL, value) }
+		get() = options.getInt(KEY_INTERVAL, 360)
+		set(value) = options.edit { putInt(KEY_INTERVAL, value) }
 
 	var isWifiOnly: Boolean
-		get() = prefs.getBoolean(KEY_WIFI_ONLY, false)
-		set(value) = prefs.edit { putBoolean(KEY_WIFI_ONLY, value) }
+		get() = options.getBoolean(KEY_WIFI_ONLY, false)
+		set(value) = options.edit { putBoolean(KEY_WIFI_ONLY, value) }
 
 	var isSyncOnStart: Boolean
-		get() = prefs.getBoolean(KEY_SYNC_ON_START, true)
-		set(value) = prefs.edit { putBoolean(KEY_SYNC_ON_START, value) }
+		get() = options.getBoolean(KEY_SYNC_ON_START, true)
+		set(value) = options.edit { putBoolean(KEY_SYNC_ON_START, value) }
 
 	var contentSections: Set<DriveContentSection>
-		get() = prefs.getStringSet(KEY_CONTENT_SECTIONS, null)
+		get() = options.getStringSet(KEY_CONTENT_SECTIONS, null)
 			?.mapNotNullTo(hashSetOf()) { runCatching { DriveContentSection.valueOf(it) }.getOrNull() }
 			?: DriveContentSection.entries.toSet()
-		set(value) = prefs.edit { putStringSet(KEY_CONTENT_SECTIONS, value.mapTo(hashSetOf()) { it.name }) }
+		set(value) {
+            if (contentSections != value) {
+                invalidate()
+                options.edit(commit = true) { putStringSet(KEY_CONTENT_SECTIONS, value.mapTo(hashSetOf()) { it.name }) }
+            }
+        }
 
 	val backupSections: Set<BackupSection>
 		get() = contentSections.flatMapTo(hashSetOf(), DriveContentSection::backupSections) + BackupSection.INDEX
@@ -104,62 +195,6 @@ class SyncBackendSettings @Inject constructor(
 	var lastSyncError: String?
 		get() = prefs.getString(KEY_LAST_ERROR, null)
 		set(value) = prefs.edit { putString(KEY_LAST_ERROR, value) }
-
-	var uploadSessionUrl: String?
-		get() = prefs.getString(KEY_UPLOAD_SESSION, null)
-		set(value) = prefs.edit { putString(KEY_UPLOAD_SESSION, value) }
-
-    var uploadAccount: String?
-        get() = prefs.getString("upload_account", null)
-        set(value) = prefs.edit { putString("upload_account", value) }
-
-    var uploadFileName: String?
-        get() = prefs.getString("upload_file_name", null)
-        set(value) = prefs.edit { putString("upload_file_name", value) }
-
-	var uploadFileId: String?
-		get() = prefs.getString(KEY_UPLOAD_FILE_ID, null)
-		set(value) = prefs.edit { putString(KEY_UPLOAD_FILE_ID, value) }
-
-	var uploadBaseVersion: String?
-		get() = prefs.getString(KEY_UPLOAD_BASE_VERSION, null)
-		set(value) = prefs.edit { putString(KEY_UPLOAD_BASE_VERSION, value) }
-
-	var uploadPayloadPath: String?
-		get() = prefs.getString(KEY_UPLOAD_PATH, null)
-		set(value) = prefs.edit { putString(KEY_UPLOAD_PATH, value) }
-
-	var uploadPayloadHash: String?
-		get() = prefs.getString(KEY_UPLOAD_HASH, null)
-		set(value) = prefs.edit { putString(KEY_UPLOAD_HASH, value) }
-
-	var uploadLength: Long
-		get() = prefs.getLong(KEY_UPLOAD_LENGTH, 0L)
-		set(value) = prefs.edit { putLong(KEY_UPLOAD_LENGTH, value) }
-
-	var uploadOffset: Long
-		get() = prefs.getLong(KEY_UPLOAD_OFFSET, 0L)
-		set(value) = prefs.edit { putLong(KEY_UPLOAD_OFFSET, value) }
-
-	var uploadCreatedAt: Long
-		get() = prefs.getLong(KEY_UPLOAD_CREATED_AT, 0L)
-		set(value) = prefs.edit { putLong(KEY_UPLOAD_CREATED_AT, value) }
-
-	fun clearUploadState(deletePayload: Boolean = true) {
-		if (deletePayload) uploadPayloadPath?.let(::File)?.takeIf(File::exists)?.delete()
-		prefs.edit {
-			remove("upload_account")
-            remove("upload_file_name")
-			remove(KEY_UPLOAD_SESSION)
-			remove(KEY_UPLOAD_FILE_ID)
-			remove(KEY_UPLOAD_BASE_VERSION)
-			remove(KEY_UPLOAD_PATH)
-			remove(KEY_UPLOAD_HASH)
-			remove(KEY_UPLOAD_LENGTH)
-			remove(KEY_UPLOAD_OFFSET)
-			remove(KEY_UPLOAD_CREATED_AT)
-		}
-	}
 
 	private fun migrateBackend(): SyncBackend {
 		val accountType = context.getString(R.string.account_type_sync)
@@ -196,14 +231,6 @@ class SyncBackendSettings @Inject constructor(
 		private const val KEY_SYNC_ON_START = "sync_on_start"
 		private const val KEY_LAST_SYNC = "last_sync"
 		private const val KEY_LAST_ERROR = "last_error"
-		private const val KEY_UPLOAD_SESSION = "upload_session"
-		private const val KEY_UPLOAD_FILE_ID = "upload_file_id"
-		private const val KEY_UPLOAD_BASE_VERSION = "upload_base_version"
-		private const val KEY_UPLOAD_PATH = "upload_path"
-		private const val KEY_UPLOAD_HASH = "upload_hash"
-		private const val KEY_UPLOAD_LENGTH = "upload_length"
-		private const val KEY_UPLOAD_OFFSET = "upload_offset"
-		private const val KEY_UPLOAD_CREATED_AT = "upload_created_at"
 		private const val KEY_CONTENT_SECTIONS = "content_sections"
 	}
 }

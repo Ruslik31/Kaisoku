@@ -140,4 +140,5 @@ enum class ExtendedDriveStatus {
 
 data class ExtendedDriveResult(val status: ExtendedDriveStatus, val lanes: Map<String, ExtendedDriveStatus> = emptyMap())
 
-internal class ExtendedDriveHttpException(val status: Int) : IOException("Extended Drive HTTP $status")
+internal class ExtendedDriveHttpException(val status: Int, val failure: org.koitharu.kotatsu.sync.drive.DriveApiException =
+    org.koitharu.kotatsu.sync.drive.DriveApiException(status, "HTTP $status")) : IOException("Extended Drive HTTP $status")

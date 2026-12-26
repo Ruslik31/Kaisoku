@@ -346,9 +346,11 @@ class BackupRepository @Inject constructor(
                             upsertManga(it.manga)
                             require(it.metadataVersion in 0..1) { "Unsupported metadata override version" }
                             require(it.manga.id !in pendingPreferenceMetadata) { "Duplicate preference metadata identity" }
-                            preferenceMetadataBytes += json.encodeToString(serializer<MangaPreferencesBackup>(), it).length.toLong() * 4
-                            require(pendingPreferenceMetadata.size < 20_000 && preferenceMetadataBytes <=
-                                org.koitharu.kotatsu.sync.extended.MetadataOverrideTransfer.MAX_BYTES) { "Preference metadata is too large" }
+                            preferenceMetadataBytes += json.encodeToString(serializer<MangaPreferencesBackup>(), it).toByteArray(Charsets.UTF_8).size.toLong()
+                            require(pendingPreferenceMetadata.size < 20_000) { "Too many manga preferences" }
+                            val limit = org.koitharu.kotatsu.sync.extended.MetadataOverrideTransfer.MAX_BYTES.toLong()
+                            if (preferenceMetadataBytes > limit) throw org.koitharu.kotatsu.sync.drive.DriveSizeException(
+                                "manga_preferences", preferenceMetadataBytes, limit)
                             val old = getPreferencesDao().find(it.manga.id)
                             // Causal metadata is applied after section discovery, independent of ZIP order.
                             getPreferencesDao().upsert(it.toEntity(old?.coverUrlOverride, old?.descriptionOverride).copy(
@@ -572,8 +574,10 @@ class BackupRepository @Inject constructor(
     private fun backupCustomCover(backup: MangaPreferencesBackup): MangaPreferencesBackup {
         val uri = backup.coverOverride?.let(Uri::parse) ?: return backup
         if (uri.scheme != "file" && uri.scheme != "content") return backup
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_CUSTOM_COVER_BYTES) }
-            ?: return backup.copy(coverOverride = null)
+        val bytes = try { context.contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_CUSTOM_COVER_BYTES) } }
+        catch (e: org.koitharu.kotatsu.sync.drive.DriveSizeException) {
+            throw org.koitharu.kotatsu.sync.drive.DriveSizeException("manga_preferences", e.actualBytes, e.limitBytes)
+        } ?: return backup.copy(coverOverride = null)
         check(bytes.size in 1..MAX_CUSTOM_COVER_BYTES) { "Custom cover exceeds Google Drive size limit" }
         val extension = uri.lastPathSegment?.substringAfterLast('.', "")
             ?.takeIf { it.matches(Regex("[a-zA-Z0-9]{1,8}")) }

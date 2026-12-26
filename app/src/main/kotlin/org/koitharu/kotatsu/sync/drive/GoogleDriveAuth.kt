@@ -1,5 +1,6 @@
 package org.koitharu.kotatsu.sync.drive
 
+import android.accounts.Account
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
@@ -11,6 +12,7 @@ import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
@@ -58,11 +60,11 @@ data class DriveClientIdentity(
 class GoogleDriveAuth @Inject constructor(@ApplicationContext private val context: Context) {
 
 	private val client = Identity.getAuthorizationClient(context)
-	private val request = AuthorizationRequest.builder()
-		.setRequestedScopes(listOf(Scope(SCOPE_APPDATA)))
-		.build()
-
-	suspend fun authorize(activity: Activity? = null): DriveAuthorization {
+    suspend fun authorize(activity: Activity? = null, account: String? = null, choose: Boolean = false): DriveAuthorization {
+        val request = AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(SCOPE_APPDATA))).apply {
+            if (choose) setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
+            else if (!account.isNullOrBlank()) setAccount(Account(account, "com.google"))
+        }.build()
 		val authorizationClient = activity?.let(Identity::getAuthorizationClient) ?: client
 		val result = authorizationClient.authorize(request).await()
 		return result.toAuthorization()
@@ -79,6 +81,11 @@ class GoogleDriveAuth @Inject constructor(@ApplicationContext private val contex
 			GoogleAuthUtil.clearToken(context, token)
 		}
 	}
+
+    suspend fun revoke(account: String) {
+        client.revokeAccess(RevokeAccessRequest.builder().setAccount(Account(account, "com.google"))
+            .setScopes(listOf(Scope(SCOPE_APPDATA))).build()).await()
+    }
 
 	fun getClientIdentity(): DriveClientIdentity = DriveClientIdentity(
 		packageName = context.packageName,
@@ -121,8 +128,6 @@ class GoogleDriveAuth @Inject constructor(@ApplicationContext private val contex
 		const val SCOPE_APPDATA = "https://www.googleapis.com/auth/drive.appdata"
 	}
 }
-
-class DriveApiException(val code: Int, message: String) : IOException(message)
 
 class DriveSchemaException(val remoteVersion: Int) :
 	IOException("Google Drive sync data uses newer schema $remoteVersion")
