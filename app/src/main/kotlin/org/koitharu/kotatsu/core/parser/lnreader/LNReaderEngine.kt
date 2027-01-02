@@ -51,10 +51,10 @@ class LNReaderEngine(
 			qjs.evaluate<Any?>(
 				"""
 				(function() {
-					var plugin = (typeof exports !== 'undefined' && exports.default) ||
-					             (typeof exports !== 'undefined' && exports) ||
-					             (typeof module !== 'undefined' && module.exports && module.exports.default) ||
-					             (typeof module !== 'undefined' && module.exports);
+					var common = typeof module !== 'undefined' && module.exports;
+					var named = typeof exports !== 'undefined' && exports;
+					var plugin = (common && common.default) || (named && named.default) ||
+					    (common !== globalThis.__lnreaderInitialExports ? common : named) || common;
 					if (plugin && typeof plugin === 'function') {
 						plugin = new plugin();
 					}
@@ -72,6 +72,7 @@ class LNReaderEngine(
 			LnLog.d(TAG, "Plugin $pluginId loaded successfully")
 			return qjs
 		} catch (e: Exception) {
+			fetchBridge.cancelRequests()
 			qjs.close()
 			if (e is kotlinx.coroutines.CancellationException) throw e
 			LnLog.e(TAG, "Failed to load plugin $pluginId", e)
@@ -560,6 +561,7 @@ class LNReaderEngine(
 			if (typeof globalThis.module === 'undefined') {
 				globalThis.module = { exports: globalThis.exports };
 			}
+			globalThis.__lnreaderInitialExports = globalThis.module.exports;
 			// Timers polyfill
 			if (typeof globalThis.setTimeout === 'undefined') {
 				globalThis.setTimeout = function(fn) { fn(); return 1; };

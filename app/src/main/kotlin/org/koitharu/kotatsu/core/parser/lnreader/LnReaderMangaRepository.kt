@@ -1,5 +1,6 @@
 package org.koitharu.kotatsu.core.parser.lnreader
 
+import com.dokar.quickjs.QuickJs
 import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -24,6 +25,7 @@ import org.koitharu.kotatsu.parsers.model.MangaTag
 import org.koitharu.kotatsu.parsers.model.SortOrder
 import java.io.File
 import java.util.Locale
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 
 /**
@@ -71,10 +73,17 @@ class LnReaderMangaRepository(
 
 	private val listMutex = kotlinx.coroutines.sync.Mutex()
 	private val pagination = LNReaderPagination()
-	@Volatile var imageHeaders: Map<String, String> = entity.site?.let { mapOf("Referer" to it) }.orEmpty()
-		private set
+    private val imageHeadersLock = Any()
+    @Volatile private var imageHeadersSnapshot: Map<String, String> =
+        entity.site?.let { Collections.singletonMap("Referer", it) }.orEmpty()
+    val imageHeaders: Map<String, String> get() = imageHeadersSnapshot
 	@Volatile private var imageHeadersLoaded = false
 	private val imageHeadersMutex = kotlinx.coroutines.sync.Mutex()
+
+    private fun mergeImageHeaders(headers: Map<String, String>) = synchronized(imageHeadersLock) {
+        imageHeadersSnapshot = Collections.unmodifiableMap(LinkedHashMap(imageHeadersSnapshot).apply { putAll(headers) })
+        imageHeadersLoaded = true
+    }
 
 	override suspend fun getImageHeaders(): Map<String, String> {
 		if (!imageHeadersLoaded) imageHeadersMutex.withLock {
@@ -237,31 +246,46 @@ class LnReaderMangaRepository(
 		entity.site?.toHttpUrlOrNull()?.resolve(path)?.toString() ?: path
 
     private suspend fun <T> executeInPluginContext(discovery: Boolean = false, block: suspend (LNReaderPluginBridge) -> T): T {
-        return pluginContexts.withLock(entity.pluginId) { withContext(Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
+            val operationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             val client = if (discovery) httpClient.newBuilder().callTimeout(20, TimeUnit.SECONDS).build() else httpClient
-            val fetchBridge = LNReaderFetchBridge(client, entity.pluginId, kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job])
-            val engine = LNReaderEngine(fetchBridge, if (discovery) storage.snapshot() else storage)
-            val qjs = engine.createPluginContext(entity.jsCode, entity.pluginId)
-            try {
-                val bridge = LNReaderPluginBridge(qjs, entity.pluginId)
-                imageHeaders = imageHeaders + bridge.imageHeaders()
-                imageHeadersLoaded = true
-                block(bridge).also {
-                    // Re-throw any fatal interactive exceptions that were tunneled out of the fetch
-                    // bridge even if JS swallowed the error and resolved the promise.
+            lateinit var fetchBridge: LNReaderFetchBridge
+            contextAdmission.use(create = {
+                fetchBridge = LNReaderFetchBridge(client, entity.pluginId, operationJob)
+                val engine = LNReaderEngine(fetchBridge, if (discovery) storage.snapshot() else storage)
+                PluginContext(engine.createPluginContext(entity.jsCode, entity.pluginId), fetchBridge)
+            }) { context ->
+                try {
+                    val bridge = LNReaderPluginBridge(context.quickJs, entity.pluginId)
+                        .cancelRequestsOnFailure(fetchBridge::cancelRequests)
+                    mergeImageHeaders(bridge.imageHeaders())
+                    block(bridge).also {
+                        // Keep protection handoff even if this plugin swallowed its fetch error.
+                        fetchBridge.pendingFatalException?.let { throw it }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     fetchBridge.pendingFatalException?.let { throw it }
+                    LnLog.e(TAG, "executeInPluginContext failed for ${source.name}", e)
+                    val context = fetchBridge.lastRequestDescription?.let { "\n$it" }.orEmpty()
+                    throw LNReaderJSException("LNReader JS Error in ${source.name}: ${e.message ?: e.javaClass.simpleName}$context", e)
                 }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                fetchBridge.pendingFatalException?.let { throw it }
-                LnLog.e(TAG, "executeInPluginContext failed for ${source.name}", e)
-                val context = fetchBridge.lastRequestDescription?.let { "\n$it" }.orEmpty()
-                throw LNReaderJSException("LNReader JS Error in ${source.name}: ${e.message ?: e.javaClass.simpleName}$context", e)
-            } finally {
-                qjs.close()
             }
-        } }
+        }
+    }
+
+    private class PluginContext(
+        val quickJs: QuickJs,
+        private val fetchBridge: LNReaderFetchBridge,
+    ) : AutoCloseable {
+        override fun close() {
+            try {
+                fetchBridge.cancelRequests()
+            } finally {
+                quickJs.close()
+            }
+        }
     }
 
 	private suspend fun loadChapterHtml(chapter: MangaChapter): String {
@@ -349,7 +373,7 @@ class LnReaderMangaRepository(
 	}
 
 	companion object {
-		private val pluginContexts = MultiMutex<String>()
+        private val contextAdmission = LNReaderContextAdmission()
 		private const val TAG = "LnReaderRepo"
 		const val CHAPTER_SEPARATOR = "|||"
 		private const val LONG_HASH_SEED = 1125899906842597L

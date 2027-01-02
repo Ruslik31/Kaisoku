@@ -6,6 +6,9 @@
 package org.koitharu.kotatsu.core.parser.lnreader
 
 import com.dokar.quickjs.QuickJs
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -40,6 +43,12 @@ class LNReaderPluginBridge(
 		private const val TAG = "LNReaderPluginBridge"
 		private const val DEFAULT_TIMEOUT_MS = 30_000L
 	}
+
+    private var cancelRequests: () -> Unit = {}
+
+    internal fun cancelRequestsOnFailure(callback: () -> Unit): LNReaderPluginBridge = apply {
+        cancelRequests = callback
+    }
 
 	private var nextCall = 0L
 
@@ -337,37 +346,57 @@ class LNReaderPluginBridge(
 	/**
 	 * Execute an async JS script, poll for result in global variable, return JSON string.
 	 */
-	private suspend fun executeAsyncAndPoll(
-		script: String,
-		resultVar: String,
-		methodName: String,
-	): String = try {
-		withTimeoutOrNull(timeoutMs) {
-			qjs.evaluate<Any?>("globalThis.$resultVar = undefined;\n" + script, "<$methodName>")
-			while (true) {
-				val result = qjs.evaluate<String?>(
-					"__lnreaderStringifyForHost(globalThis.$resultVar) || null", "<result>",
-				)
-				if (result != null) {
-					val obj = json.parseToJsonElement(result).jsonObject
-					if (obj["success"]?.jsonPrimitive?.booleanOrNull != true) {
-						val reason = obj["error"]?.jsonPrimitive?.contentOrNull
-							?.takeUnless { it.isBlank() || it == "null" || it == "undefined" }
-							?: "Plugin rejected the request without error details. Retry the chapter or open it on the source website."
-						throw LNReaderJSException("$methodName failed: $reason")
-					}
-					return@withTimeoutOrNull obj["data"]?.jsonPrimitive?.contentOrNull
-						?: throw LNReaderJSException("$methodName returned no data")
-				}
-				delay(20)
-			}
-			error("Unreachable")
-		} ?: throw LNReaderJSException("$methodName timed out after ${timeoutMs / 1000} seconds. Please retry.")
-	} finally {
-		withContext(NonCancellable) {
-			runCatching { qjs.evaluate<Any?>("delete globalThis.$resultVar;", "<cleanup>") }
-		}
-	}
+    @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+    private suspend fun executeAsyncAndPoll(
+        script: String,
+        resultVar: String,
+        methodName: String,
+    ): String = try {
+        withTimeoutOrNull(timeoutMs) {
+            // Cancel native HTTP as soon as this timeout starts cancelling, even while evaluate is blocked.
+            // The context remains owned until its synchronous binding returns; no late JNI callback survives close.
+            val callJob = currentCoroutineContext()[Job]
+            val cancellation = callJob?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) {
+                if (callJob.isCancelled) cancelRequests()
+            }
+            try {
+                qjs.evaluate<Any?>("globalThis.$resultVar = undefined;\n" + script, "<$methodName>")
+                callJob?.ensureActive()
+                while (true) {
+                    val result = qjs.evaluate<String?>(
+                        "__lnreaderStringifyForHost(globalThis.$resultVar) || null", "<result>",
+                    )
+                    callJob?.ensureActive()
+                    if (result != null) {
+                        val obj = json.parseToJsonElement(result).jsonObject
+                        if (obj["success"]?.jsonPrimitive?.booleanOrNull != true) {
+                            val reason = obj["error"]?.jsonPrimitive?.contentOrNull
+                                ?.takeUnless { it.isBlank() || it == "null" || it == "undefined" }
+                                ?: "Plugin rejected the request without error details. Retry the chapter or open it on the source website."
+                            throw LNReaderJSException("$methodName failed: $reason")
+                        }
+                        return@withTimeoutOrNull obj["data"]?.jsonPrimitive?.contentOrNull
+                            ?: throw LNReaderJSException("$methodName returned no data")
+                    }
+                    delay(20)
+                }
+                error("Unreachable")
+            } catch (error: Exception) {
+                // Preserve this timeout's cancellation cause when native HTTP reports its own cancellation.
+                callJob?.ensureActive()
+                throw error
+            } finally {
+                cancellation?.dispose()
+            }
+        } ?: throw LNReaderJSException("$methodName timed out after ${timeoutMs / 1000} seconds. Please retry.")
+    } catch (error: Exception) {
+        cancelRequests()
+        throw error
+    } finally {
+        withContext(NonCancellable) {
+            runCatching { qjs.evaluate<Any?>("delete globalThis.$resultVar;", "<cleanup>") }
+        }
+    }
 
 	suspend fun resolveUrl(path: String, isNovel: Boolean = true, requireSupported: Boolean = false): String? {
 		val result = qjs.evaluate<String?>(

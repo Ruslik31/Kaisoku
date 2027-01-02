@@ -1,0 +1,27 @@
+{
+  "quickjs_kt": {
+    "repository": "https://github.com/dokar3/quickjs-kt",
+    "version": "1.0.0-alpha13",
+    "commit": "d2fefdc451678d09bbef5526c3b00f12e41cd5cf",
+    "license": "Apache-2.0"
+  },
+  "quickjs": {
+    "repository": "https://github.com/bellard/quickjs",
+    "commit": "36911f0d3ab1a4c190a4d5cbe7c2db225a455389",
+    "version": "2024-02-14",
+    "license": "MIT"
+  },
+  "c_vector": {
+    "repository": "https://github.com/eteran/c-vector",
+    "commit": "774773d4cb1e66dd736e90e7f482d4f22af464c6",
+    "license": "MIT"
+  },
+  "backport": {
+    "pull_request": "https://github.com/dokar3/quickjs-kt/pull/274",
+    "commit": "5c228b783a17de891ae983baec4b655f65853bce",
+    "released_in": "1.1.1",
+    "changes": "Library-lifetime JNI resources and atomic shared-cache publication with the alpha13 JNI interface."
+  },
+  "android_ndk": "28.2.13676358",
+  "runtime_marker": "kaisoku-quickjs-jni-lifetime-v1"
+}

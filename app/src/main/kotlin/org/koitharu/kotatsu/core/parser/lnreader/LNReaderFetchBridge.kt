@@ -5,6 +5,8 @@
  */
 package org.koitharu.kotatsu.core.parser.lnreader
 
+import kotlinx.coroutines.CancellationException
+import okhttp3.Call
 import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -38,17 +40,31 @@ class LNReaderFetchBridge(
 			"Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 	}
 
+	@Volatile
 	var pendingFatalException: Exception? = null
+	@Volatile
 	var lastRequestDescription: String? = null
 		private set
 
-	/**
-	 * Performs an HTTP request matching the Fetch API contract.
-	 * Called from JavaScript via native bridge.
-	 */
+    private val requestLock = Any()
+    private val activeCalls = mutableSetOf<Call>()
+    @Volatile
+    private var cancelled = false
+
+    /** Stops only requests owned by this plugin context, including callbacks arriving after cleanup. */
+    fun cancelRequests() {
+        val calls = synchronized(requestLock) {
+            cancelled = true
+            activeCalls.toList()
+        }
+        calls.forEach(Call::cancel)
+    }
+
+    /** Fetch Response contract; repository contexts execute this blocking request on Dispatchers.IO. */
     @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
     fun fetch(url: String, initStr: String? = null): String {
         return try {
+            ensureActive()
             LnLog.d(TAG, "[$pluginId] Fetching: $url")
 
             val parsedUrl = url.toHttpUrlOrNull()
@@ -88,12 +104,17 @@ class LNReaderFetchBridge(
                 else -> requestBody
             })
 
-            operationJob?.ensureActive()
+            ensureActive()
             val call = httpClient.newCall(requestBuilder.build())
+            synchronized(requestLock) {
+                ensureActive()
+                activeCalls.add(call)
+            }
             val cancellation = operationJob?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) {
                 if (operationJob.isCancelled) call.cancel()
             }
             try { call.execute().use { response ->
+                ensureActive()
                 lastRequestDescription = "HTTP ${response.code}: ${response.request.url.scheme}://${response.request.url.host}${response.request.url.encodedPath}"
                 val responseBody = response.body?.string() ?: ""
                 val responseHeaders = mutableMapOf<String, String>()
@@ -115,10 +136,13 @@ class LNReaderFetchBridge(
                 responseJson.put("headers", jsHeaders)
 
                 responseJson.toString()
-            } } finally { cancellation?.dispose() }
+            } } finally {
+                cancellation?.dispose()
+                synchronized(requestLock) { activeCalls.remove(call) }
+            }
         } catch (e: Exception) {
-            operationJob?.ensureActive()
-            if (e is kotlinx.coroutines.CancellationException) throw e
+            ensureActive()
+            if (e is CancellationException) throw e
             lastRequestDescription = "${lastRequestDescription.orEmpty()}: ${e.message ?: e.javaClass.simpleName}"
             val causeList = generateSequence(e as Throwable) { it.cause }.toList()
             val interactiveEx = causeList.find {
@@ -138,6 +162,11 @@ class LNReaderFetchBridge(
                 errorResponse(url, 0, "Fatal Error", "Fatal error: ${e.message}")
             }
         }
+    }
+
+    private fun ensureActive() {
+        operationJob?.ensureActive()
+        if (cancelled) throw CancellationException("LNReader context closed")
     }
 
     /**

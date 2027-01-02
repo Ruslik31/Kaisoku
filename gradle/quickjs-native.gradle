@@ -1,0 +1,171 @@
+import org.gradle.api.artifacts.transform.CacheableTransform
+import org.gradle.api.artifacts.transform.InputArtifact
+import org.gradle.api.artifacts.transform.TransformAction
+import org.gradle.api.artifacts.transform.TransformOutputs
+import org.gradle.api.artifacts.transform.TransformParameters
+import org.gradle.api.attributes.Attribute
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemLocation
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+// Retain the published alpha13 Kotlin binding, but package only the matching rebuilt JNI sources.
+@CacheableTransform
+abstract class QuickJsSourceAar implements TransformAction<TransformParameters.None> {
+    private static final String ORIGINAL_SHA256 = '3484b8ce70e082c4e959cc91502ba858fefc603f071606bf915c7d15dcceea43'
+    private static final Set<String> ORIGINAL_LIBS = [
+        'jni/arm64-v8a/libquickjs.so', 'jni/armeabi-v7a/libquickjs.so',
+        'jni/x86/libquickjs.so', 'jni/x86_64/libquickjs.so',
+    ].toSet()
+
+    @InputArtifact
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract Provider<FileSystemLocation> getInputArtifact()
+
+    @Override
+    void transform(TransformOutputs outputs) {
+        def input = inputArtifact.get().asFile
+        new ZipFile(input).withCloseable { archive ->
+            def entries = Collections.list(archive.entries())
+            def natives = entries.findAll { it.name.matches('jni/[^/]+/libquickjs\\.so') }*.name.toSet()
+            if (natives.isEmpty()) {
+                outputs.file(input)
+                return
+            }
+            def digest = { byte[] bytes -> MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() }
+            if (natives != ORIGINAL_LIBS || digest(input.bytes) != ORIGINAL_SHA256) {
+                throw new GradleException('Review the pinned QuickJS binding before changing its native runtime')
+            }
+            def retained = [:]
+            def result = outputs.file(input.name)
+            new ZipOutputStream(new FileOutputStream(result)).withCloseable { out ->
+                entries.each { entry ->
+                    if (!ORIGINAL_LIBS.contains(entry.name)) {
+                        byte[] bytes = archive.getInputStream(entry).withCloseable { it.bytes }
+                        retained[entry.name] = digest(bytes)
+                        def copy = new ZipEntry(entry.name)
+                        copy.time = entry.time
+                        out.putNextEntry(copy)
+                        out.write(bytes)
+                        out.closeEntry()
+                    }
+                }
+            }
+            new ZipFile(result).withCloseable { transformed ->
+                def names = Collections.list(transformed.entries())*.name.toSet()
+                if (names != retained.keySet()) throw new GradleException('QuickJS AAR entry inventory changed')
+                retained.each { name, expected ->
+                    if (digest(transformed.getInputStream(transformed.getEntry(name)).withCloseable { it.bytes }) != expected) {
+                        throw new GradleException('QuickJS wrapper or resource changed: ' + name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@CacheableTask
+abstract class VerifyQuickJsNative extends DefaultTask {
+    @InputDirectory
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getNativeDirectory()
+
+    @Input
+    abstract ListProperty<String> getExpectedAbis()
+
+    @OutputFile
+    abstract RegularFileProperty getReceipt()
+
+    @TaskAction
+    void verifyRuntime() {
+        def expected = expectedAbis.get().toSet()
+        def found = [:]
+        nativeDirectory.get().asFile.eachFileRecurse { file ->
+            if (file.isFile() && file.name == 'libkaisoku_quickjs.so') {
+                throw new GradleException('Unexpected staged QuickJS native library')
+            }
+            if (file.isFile() && file.name == 'libquickjs.so') {
+                def abi = file.parentFile.name
+                if (!expected.contains(abi) || found.containsKey(abi)) throw new GradleException('Unexpected QuickJS ABI: ' + abi)
+                byte[] bytes = file.bytes
+                if (bytes.length < 64 || bytes[0] != 0x7f || bytes[1] != 69 || bytes[2] != 76 || bytes[3] != 70 || bytes[5] != 1) {
+                    throw new GradleException('Invalid QuickJS ELF: ' + abi)
+                }
+                def machine = (bytes[18] & 255) | ((bytes[19] & 255) << 8)
+                def architecture = ['arm64-v8a': [2, 183], 'armeabi-v7a': [1, 40], 'x86': [1, 3], 'x86_64': [2, 62]][abi]
+                if (bytes[4] != architecture[0] || machine != architecture[1] ||
+                        !new String(bytes, StandardCharsets.ISO_8859_1).contains('kaisoku-quickjs-jni-lifetime-v1')) {
+                    throw new GradleException('Missing source-built QuickJS runtime: ' + abi)
+                }
+                found[abi] = [sha256: MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString(), bytes: bytes.length]
+            }
+        }
+        if (found.keySet() != expected) throw new GradleException('Missing source-built QuickJS ABIs: ' + (expected - found.keySet()))
+        def output = receipt.get().asFile
+        output.parentFile.mkdirs()
+        output.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(
+            [status: 'verified', libraries: found, marker: 'kaisoku-quickjs-jni-lifetime-v1'])) + '\n'
+    }
+}
+
+def nativeSource = Attribute.of('org.kaisoku.quickjs.native', String)
+def artifactType = Attribute.of('artifactType', String)
+dependencies {
+    attributesSchema.attribute(nativeSource)
+    artifactTypes.maybeCreate('aar').attributes.attribute(nativeSource, 'prebuilt')
+    registerTransform(QuickJsSourceAar) {
+        from.attribute(artifactType, 'aar').attribute(nativeSource, 'prebuilt')
+        to.attribute(artifactType, 'aar').attribute(nativeSource, 'source')
+    }
+}
+configurations.configureEach { configuration ->
+    if (configuration.canBeResolved) configuration.attributes.attribute(nativeSource, 'source')
+}
+
+android {
+    ndkVersion '28.2.13676358'
+    externalNativeBuild {
+        cmake {
+            path rootProject.file('native/quickjs/CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+    defaultConfig {
+        externalNativeBuild {
+            cmake { targets 'kaisoku_quickjs' }
+        }
+    }
+}
+
+// AGP exposes merged native libraries for reading; normal packaging owns their output.
+def mergedNativeLibraries = androidComponents.class.classLoader
+    .loadClass('com.android.build.api.artifact.SingleArtifact$MERGED_NATIVE_LIBS').getField('INSTANCE').get(null)
+def configuredAbis = android.defaultConfig.ndk.abiFilters.toList()
+def supportedAbis = configuredAbis ?: ['arm64-v8a', 'armeabi-v7a', 'x86', 'x86_64']
+def requestedAbis = providers.gradleProperty('android.injected.build.abi').orElse('').get()
+if (requestedAbis) supportedAbis = supportedAbis.intersect(requestedAbis.split(',').toList())
+if (!supportedAbis) throw new GradleException('No supported QuickJS ABI selected')
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def suffix = variant.name.capitalize()
+    def check = tasks.register('verify' + suffix + 'QuickJsNative', VerifyQuickJsNative) {
+        nativeDirectory.set(variant.artifacts.get(mergedNativeLibraries))
+        expectedAbis.set(supportedAbis)
+        receipt.set(layout.buildDirectory.file('intermediates/quickjs_native_verification/' + variant.name + '/receipt.json'))
+    }
+    tasks.matching { it.name == 'strip' + suffix + 'DebugSymbols' || it.name == 'package' + suffix }.configureEach {
+        dependsOn(check)
+    }
+}

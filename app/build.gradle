@@ -303,6 +303,8 @@ android {
 
 preBuild.dependsOn tasks.named('generateTokenSeal')
 
+apply from: rootProject.file('gradle/quickjs-native.gradle')
+
 dependencies {
 	def parsersVersion = libs.versions.parsers.get()
 	if (System.properties.containsKey('parsersVersionOverride')) {
