@@ -6,3 +6,4 @@
 - Export downloaded novels as EPUB
 - Add optional crop, list-filter memory and browser blocking options
 - Update Indonesian translations
+- Fix parallel novel downloads and applying updated sources
