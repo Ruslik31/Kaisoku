@@ -225,7 +225,12 @@ interface MangaRepository {
                         }
                 }
                 cache[source]?.get()?.let { current ->
-                    if (current !is EmptyMangaRepository || !hasRestoredAdapter(source)) return@synchronized current
+                    // Source names survive updates/removal; the cached repository owns one immutable plugin bundle.
+                    val staleNovel = current is LnReaderMangaRepository &&
+                        current.entity != lnReaderSourceManager.peekEntity(current.entity.pluginId)
+                    if (!staleNovel && (current !is EmptyMangaRepository || !hasRestoredAdapter(source))) {
+                        return@synchronized current
+                    }
                     cache.remove(source)
                     contentCache.clear(source)
                 }
